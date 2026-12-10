@@ -1923,8 +1923,12 @@ struct LibraryView: View {
         guard !playLoad.isLoading else { return }
         playLoad.clearError()
         store.returnAnchorID = groupID
-        closeChartSheet()
+        // ロード保持（previewHold）を先に立ててからシートを
+        // 閉じる。逆順だとシート閉じの unpin が先に効いて
+        // プレビューが破棄され、ロード中保持で頭から再生し
+        // 直しになることがあった（2026-12-11 本人報告）
         onSelect(song, groupID)
+        closeChartSheet()
     }
 
     /// プレイ／リザルトから戻った直後のスクロール復帰。
@@ -2047,9 +2051,14 @@ final class HoverAudioPlayer {
         // 頭からやり直しになっていた（2026-12-08 本人指摘）。
         // 止まっている場合だけ現在位置から再開する
         if let p = player, currentPath == path {
-            if !p.isPlaying { p.play() }
+            if !p.isPlaying {
+                fuekey169_shell_log(
+                    "preview: resume at \(p.currentTime)s")
+                p.play()
+            }
             return
         }
+        fuekey169_shell_log("preview: fresh start")
         stop()
         guard let p = try? AVAudioPlayer(contentsOf: URL(fileURLWithPath: path))
         else { return }
@@ -2099,6 +2108,13 @@ final class HoverPreviewModel: ObservableObject {
     /// 譜面選択シート表示中の固定（シートが開くとホバーが外れて
     /// プレビューが止まるため、シート表示中はこちらで保持する）
     private var pinned = false
+    /// 破棄の猶予期間中も GIF を表示し続けるための保持。
+    /// unpin／stopAll がロード保持（previewHold）の反映より
+    /// 先に届く順序でも、猶予内に pin が割り込めば音声は
+    /// 現在位置から再開し、GIF も頭出しにならない
+    /// （2026-12-11 本人報告「譜面を決定した時 preview が
+    /// 最初から流れてしまう」への対応）
+    private var graceHold = false
     private let audio = HoverAudioPlayer()
     /// 曲名ロゴのフォールバックに使う曲メタデータ（曲タイルが
     /// setHover で渡す。フォルダタイルはパスだけなので nil の
@@ -2106,7 +2122,7 @@ final class HoverPreviewModel: ObservableObject {
     private var logoSong: SongItem?
 
     private func refreshHovering() {
-        hovering = pointerInside || pinned
+        hovering = pointerInside || pinned || graceHold
     }
 
     /// ホバー解除時の破棄を遅らせる世代カウンタ。シート表示の
@@ -2117,12 +2133,16 @@ final class HoverPreviewModel: ObservableObject {
                   song: SongItem? = nil) {
         if let song { logoSong = song }
         pointerInside = inside
-        refreshHovering()
         if inside {
             stopGeneration += 1   // 予約済みの破棄を取り消す
+            graceHold = false
+            refreshHovering()
             startPreview(chartPath: chartPath)
-        } else if !pinned {
-            pauseAndScheduleStop()
+        } else {
+            refreshHovering()
+            if !pinned {
+                pauseAndScheduleStop()
+            }
         }
     }
 
@@ -2133,12 +2153,16 @@ final class HoverPreviewModel: ObservableObject {
     /// が来れば現在位置から再開し、来なければ従来どおり止める
     private func pauseAndScheduleStop() {
         audio.pause()
+        graceHold = true
+        refreshHovering()
         stopGeneration += 1
         let gen = stopGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
             [weak self] in
             guard let self, self.stopGeneration == gen,
                   !self.pointerInside, !self.pinned else { return }
+            self.graceHold = false
+            self.refreshHovering()
             self.audio.stop()
         }
     }
@@ -2162,7 +2186,10 @@ final class HoverPreviewModel: ObservableObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.audioPath = aud
-                    if self.hovering, let aud {
+                    // 猶予保持（graceHold）だけでは再生を始め
+                    // ない: ロック／解除直後に解決が終わっても
+                    // 鳴り出さないようにする
+                    if self.pointerInside || self.pinned, let aud {
                         self.audio.play(path: aud)
                     }
                     self.endResolution()
@@ -2211,6 +2238,7 @@ final class HoverPreviewModel: ObservableObject {
     func pin(chartPath: String) {
         stopGeneration += 1   // ホバー解除で予約された破棄を取り消す
         pinned = true
+        graceHold = false
         refreshHovering()
         // startPreview → audio.play は同一パスなら再生成せず、
         // 一時停止中なら現在位置から再開する（頭出しにならない）
@@ -2218,22 +2246,29 @@ final class HoverPreviewModel: ObservableObject {
     }
 
     func unpin() {
-        stopGeneration += 1
         pinned = false
         refreshHovering()
         if !pointerInside {
-            audio.stop()
+            // 即破棄せず一時停止＋猶予付き破棄にする。譜面決定
+            // 時はシートを閉じる unpin とロード保持の pin が
+            // ほぼ同時に届くため、先に unpin が効いても猶予内
+            // の pin で現在位置から再開できる（2026-12-11
+            // 本人報告への対応）。決定でない通常のシート閉じ
+            // では一時停止で即無音になり、猶予後に破棄される
+            // ため、聞こえ方は従来どおり
+            pauseAndScheduleStop()
         }
     }
 
     func stopAll() {
-        stopGeneration += 1
         pointerInside = false
         pinned = false
-        hovering = false
         pendingResolutions = 0
         resolving = false
-        audio.stop()
+        // ロック／タイル消滅でも即破棄せず、一時停止＋猶予
+        // 付き破棄にする（無音化は一時停止で即時。猶予内に
+        // pin／再ホバーが来れば現在位置から再開する）
+        pauseAndScheduleStop()
     }
 }
 
@@ -2777,7 +2812,9 @@ struct ChartSelectSheet: View {
                 .contentShape(Rectangle())
                 .juiceHoverRow()
                 .onTapGesture {
-                    onClose()
+                    // シートを閉じるのは selectSong 側（ロード
+                    // 保持を立ててから閉じる順序を守るため、
+                    // ここでは閉じない）
                     onSelect(chart)
                 }
                 Divider().padding(.leading, 24)
