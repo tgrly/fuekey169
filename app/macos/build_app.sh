@@ -33,7 +33,7 @@ for h in bms.h bmson.h judge.h sjis.h sjis_table.h player.h rewind.h \
          sound.h loadprog.h pathutil.h; do
     cp "../../src/core/$h" "$GEN/$h"
 done
-for h in library.h config.h i18n.h score.h; do
+for h in library.h config.h i18n.h score.h favorites.h playlist.h; do
     cp "../../src/library/$h" "$GEN/$h"
 done
 for h in bga.h fontjp.h movie.h fx.h; do
