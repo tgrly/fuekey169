@@ -1,0 +1,43 @@
+# FUEKEY169 公開リポジトリ用 .gitignore
+# 曲データ・キャッシュ・作業生成物・参照コピーは公開しない
+# （2026-12-10 リリース準備の棚卸しに基づく）
+
+# 曲データ・キャッシュ・ビルド生成物
+/test-charts/
+/cache/*
+!/cache/.gitkeep
+/build/
+/app/macos/FUEKEY169.app/
+/app/macos/.build/
+
+# デザイン検討モック・出所未確認フォント・内部レポート
+/assets/mock/
+/assets/fonts/
+/assets/optimization/
+
+# テスト出力（曲名・BGA入りスクリーンショット）
+/tests/output/
+
+# アップスケール開発作業物（バイナリ・モデル・venv・作業フレーム）
+/tools/upscale/work/
+/tools/upscale/venv/
+/tools/upscale/bin/
+/tools/upscale/models/
+__pycache__/
+
+# 参照コピー（非公開リポジトリの内容を含むため公開しない）
+/third_party/
+
+# build_app.sh が src/ から生成するコピー（二重管理防止）
+/app/macos/Sources/CFuekeyCore/src_gen/
+/app/macos/Sources/CFuekeyCore/headers_gen/
+
+# macOS / エディタ
+.DS_Store
+*.swp
+
+# ログ・環境変数・配布アーカイブ
+*.log
+.env
+*.zip
+*.dmg

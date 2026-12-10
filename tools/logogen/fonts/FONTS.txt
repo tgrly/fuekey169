@@ -1,0 +1,28 @@
+FUEKEY169 title-logo v2 prototype fonts
+All fonts: SIL Open Font License 1.1 (OFL), redistributable.
+Source: Google Fonts (https://github.com/google/fonts , ofl/<family>/)
+
+Latin / display
+- Anton.ttf                Anton — ultra-bold condensed gothic
+- ArchivoBlack.ttf         Archivo Black — heavy grotesque
+- BebasNeue.ttf            Bebas Neue — tall condensed sans
+- AlfaSlabOne.ttf          Alfa Slab One — ultra-bold slab serif
+- Michroma.ttf             Michroma — futuristic wide geometric
+- Monoton.ttf              Monoton — retro neon inline display
+- Bangers.ttf              Bangers — comic display
+- Bungee.ttf               Bungee — blocky sign-painter display
+- RubikMonoOne.ttf         Rubik Mono One — heavy monospace
+- Wallpoet.ttf             Wallpoet — techno / stencil-like display
+- ZenDots.ttf              Zen Dots — dot-matrix display
+- PirataOne.ttf            Pirata One — blackletter
+- Righteous.ttf            Righteous — geometric display
+
+Japanese
+- DotGothic16.ttf          DotGothic16 — 16x16 dot pixel Japanese
+- KaiseiDecol-Bold.ttf     Kaisei Decol Bold — decorative Japanese
+- ZenMaruGothic-Black.ttf  Zen Maru Gothic Black — rounded gothic, black weight
+- ShipporiMinchoB1-ExtraBold.ttf  Shippori Mincho B1 ExtraBold — Japanese serif (mincho)
+- TrainOne.ttf             Train One — retro outlined Japanese display
+- ZenTokyoZoo.ttf          Zen Tokyo Zoo — decorative Japanese display
+- MPLUSRounded1c-ExtraBold.ttf  M PLUS Rounded 1c ExtraBold — rounded Japanese gothic
+- ZenOldMincho-Black.ttf   Zen Old Mincho Black — old-style mincho, black weight

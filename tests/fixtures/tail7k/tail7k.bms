@@ -1,0 +1,18 @@
+#PLAYER 1
+#GENRE tail-test
+#TITLE tail fixture
+#ARTIST fuekey169
+#BPM 120
+#PLAYLEVEL 7
+#TOTAL 300
+#LNTYPE 1
+#WAV01 key.wav
+#WAV02 bgm_long.wav
+
+#00111:01
+#00112:01
+#00113:01
+#00114:01
+#00211:01
+#00212:01
+#00301:02
