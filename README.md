@@ -89,16 +89,17 @@ LICENSE files for the full warranty disclaimer.*
 Copyright (C) 2026 tigerlily (tgrly)
 
 FUEKEY169 本体は GNU General Public License v3.0（GPL-3.0）の下で
-公開する。ライセンス原文はリポジトリ直下の `LICENSE` を参照。
+公開しています。ライセンス原文はリポジトリ直下の `LICENSE` を
+ご参照ください。
 
-ただし、**FUEKEY169 の名前・ロゴの使用には許可が必要**である。
+ただし、**FUEKEY169 の名前・ロゴの使用には許可が必要です**。
 GPL-3.0 が許諾するのはソフトウェアの利用・改変・再配布であり、
 名前・ロゴを自らの製品・サービスの名称や識別表示として使うことは
-含まれない。改変版を配布する場合は、元の名前・ロゴとは異なる
-名称を用いること。
+含まれません。改変版を配布する場合は、元の名前・ロゴとは異なる
+名称をご使用ください。
 
 同梱する第三者ソフトウェア・フォント等のライセンスは
-`THIRD-PARTY-LICENSES.md` にまとめてある。
+`THIRD-PARTY-LICENSES.md` にまとめてあります。
 
 ## クレジット
 
