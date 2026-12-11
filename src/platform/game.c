@@ -895,6 +895,13 @@ int game_finish_load(GameSession *gs, char *err, int err_size)
     }
     if (gs->load_shell_ui) load_rec_finish(gs);
     game_log("loadscreen: presented %d frames", s_load_draw_count);
+    {
+        int bw = 0, bh = 0;
+        int square = playview_square_bga_layout(gs->chart, gs->bga,
+                                                &bw, &bh);
+        game_log("layout: square_bga=%d (base %dx%d key_mode=%d)",
+                 square, bw, bh, gs->chart->key_mode);
+    }
     game_log("start: %s (notes=%d key_mode=%d autoplay=%d margin=%d "
              "header=%d hispeed=%.2f hs_mode=%d display=%dms "
              "eff_hispeed=%.3f volume=%d%% offset=%+dms "

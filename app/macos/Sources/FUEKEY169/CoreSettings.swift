@@ -57,7 +57,9 @@ extension AppSettings {
         fuekey169_config_set_bga_margin_mode(Int32(mode))
     }
 
-    /// プレイ画面のヘッダー表示（0=A（消す）/ 1=B（移す））
+    /// 旧プレイ画面ヘッダー表示（0=A/1=B）。キーモード・難易度
+    /// 表示の撤廃（2026-12-12）で意味を失い、設定 UI も撤去。
+    /// config キー互換のため読み書きだけ残す
     static var headerMode: Int {
         Int(fuekey169_config_header_mode())
     }

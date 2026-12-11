@@ -56,9 +56,16 @@ struct PlayView {
      * playview_toast で文字列と表示期限（譜面位置 ms）を入れる */
     char   toast[96];
     double toast_until_ms;
-    /* 余白モード4（ぼかし拡散）の状態 */
+    /* 1:1 BGA レイアウトの判定カウント文字色（平滑化した
+     * 背景輝度 counts_lum_smooth から連続補間する。-1=未判定） */
+    double counts_lum_smooth;
+    /* 余白モード4（ぼかし拡散）の状態。ambient の寸法は表示
+     * 領域のアスペクト比に合わせて決める（16:9 領域で 88x50、
+     * 1:1 レイアウトの右パネルで約 76x58）。バッファは上限
+     * 128x128 分を確保する */
     SDL_Texture *ambient_tex;
-    unsigned char ambient_px[88 * 50 * 4];
+    unsigned char ambient_px[128 * 128 * 4];
+    int    ambient_w, ambient_h;
     int    ambient_valid;
     int    ambient_src_id;
     double ambient_src_since;
@@ -371,8 +378,10 @@ static const char *JUDGE_NAME[JUDGE_KIND_COUNT] = {
  * JUDGE_COL / JUDGE_COL_DARK をそちらへ移した） */
 
 /* ---------------- 余白（マージン）合成 ---------------- */
-#define AMBIENT_W 88
-#define AMBIENT_H 50
+/* ambient（ぼかし拡散の縮小画像）の画素数目安。寸法は表示
+ * 領域のアスペクト比に合わせてこの画素数前後で決める */
+#define AMBIENT_PIXELS 4400
+#define AMBIENT_MAX_DIM 128
 #define AMBIENT_UPDATE_INTERVAL_FRAMES 10
 #define AMBIENT_NEW_WEIGHT 0.35
 
@@ -504,9 +513,9 @@ static void pv_sample(const BgaImage *img, int x, int y, int out[4])
     bga_image_pixel(img, x, y, &out[0], &out[1], &out[2], &out[3]);
 }
 
-static void pv_ambient_candidate(const BgaImage *img, unsigned char *small)
+static void pv_ambient_candidate(const BgaImage *img, unsigned char *small,
+                                 int sw, int sh)
 {
-    const int sw = AMBIENT_W, sh = AMBIENT_H;
     const int iw = img->w, ih = img->h;
     double sc = (double)sw / iw > (double)sh / ih
                     ? (double)sw / iw : (double)sh / ih;
@@ -544,37 +553,64 @@ static void pv_ambient_candidate(const BgaImage *img, unsigned char *small)
 }
 
 static void pv_ambient_update(PlayView *pv, const BgaImage *img, int src_id,
-                              double src_since)
+                              double src_since, const SDL_Rect *area)
 {
     if (!img || !img->surf) { pv->ambient_valid = 0; return; }
-    int changed = !pv->ambient_valid || src_id != pv->ambient_src_id ||
+    /* ambient の寸法は表示領域のアスペクト比に合わせる。固定
+     * 88x50（16:9）を 1:1 レイアウトの右パネル（1212x914）へ
+     * 引き伸ばすと縦に潰れてぼかし拡散に見えなくなるため
+     * （2026-12-12 本人指摘「左右のボカシが効いてない」） */
+    double aspect = area->h > 0 ? (double)area->w / area->h : 16.0 / 9.0;
+    int sw = (int)lrint(sqrt(AMBIENT_PIXELS * aspect));
+    if (sw < 16) sw = 16;
+    if (sw > AMBIENT_MAX_DIM) sw = AMBIENT_MAX_DIM;
+    int sh = (int)lrint(AMBIENT_PIXELS / (double)sw);
+    if (sh < 16) sh = 16;
+    if (sh > AMBIENT_MAX_DIM) sh = AMBIENT_MAX_DIM;
+    int dims_changed = sw != pv->ambient_w || sh != pv->ambient_h;
+    int changed = !pv->ambient_valid || dims_changed ||
+                  src_id != pv->ambient_src_id ||
                   src_since != pv->ambient_src_since;
-    if (!changed) return;
-    if (pv->ambient_valid && pv->margin_frame < pv->ambient_next_update)
+    /* 動画 BGA は同一イベント中もフレームが変わるため、静止画
+     * と同じ「イベントが変わるまで更新しない」条件だと最初の
+     * フレーム（黒やフェードイン途中）でぼかしが固まる。
+     * 動画だけ更新間隔ごとに作り直す（ブレンドで滑らかに
+     * 追従する。候補生成は約4400画素のサンプリング＋ぼかしで
+     * 10フレームに1回だけ） */
+    int periodic = img->is_movie &&
+                   pv->margin_frame >= pv->ambient_next_update;
+    if (!changed && !periodic) return;
+    if (pv->ambient_valid && !dims_changed &&
+        pv->margin_frame < pv->ambient_next_update)
         return;
 
-    unsigned char candidate[AMBIENT_W * AMBIENT_H * 4];
-    pv_ambient_candidate(img, candidate);
-    if (pv->ambient_valid) {
-        for (int i = 0; i < AMBIENT_W * AMBIENT_H * 4; i++) {
+    unsigned char candidate[AMBIENT_MAX_DIM * AMBIENT_MAX_DIM * 4];
+    pv_ambient_candidate(img, candidate, sw, sh);
+    if (pv->ambient_valid && !dims_changed) {
+        for (int i = 0; i < sw * sh * 4; i++) {
             if ((i & 3) == 3) { pv->ambient_px[i] = 255; continue; }
             pv->ambient_px[i] = (Uint8)lrint(
                 candidate[i] * AMBIENT_NEW_WEIGHT +
                 pv->ambient_px[i] * (1.0 - AMBIENT_NEW_WEIGHT));
         }
     } else {
-        memcpy(pv->ambient_px, candidate, sizeof(pv->ambient_px));
+        memcpy(pv->ambient_px, candidate, (size_t)sw * sh * 4);
     }
+    if (dims_changed && pv->ambient_tex) {
+        SDL_DestroyTexture(pv->ambient_tex);
+        pv->ambient_tex = NULL;
+    }
+    pv->ambient_w = sw;
+    pv->ambient_h = sh;
     if (!pv->ambient_tex) {
         pv->ambient_tex = SDL_CreateTexture(
             pv->ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING,
-            AMBIENT_W, AMBIENT_H);
+            sw, sh);
         if (pv->ambient_tex)
             SDL_SetTextureScaleMode(pv->ambient_tex, SDL_ScaleModeLinear);
     }
     if (pv->ambient_tex)
-        SDL_UpdateTexture(pv->ambient_tex, NULL, pv->ambient_px,
-                          AMBIENT_W * 4);
+        SDL_UpdateTexture(pv->ambient_tex, NULL, pv->ambient_px, sw * 4);
     pv->ambient_valid = 1;
     pv->ambient_src_id = src_id;
     pv->ambient_src_since = src_since;
@@ -638,7 +674,7 @@ static void pv_draw_margin_background(PlayView *pv, BgaBank *bank,
         return;
     }
     /* モード 4: ぼかし拡散 */
-    if (img) pv_ambient_update(pv, img, src_id, src_since);
+    if (img) pv_ambient_update(pv, img, src_id, src_since, area);
     if (pv->ambient_valid && pv->ambient_tex) {
         SDL_RenderCopy(pv->ren, pv->ambient_tex, NULL, area);
     } else {
@@ -701,6 +737,263 @@ static int pv_current_measure(const BmsChart *c, double pos)
     return m;
 }
 
+/* ---------------- 1:1 BGA レイアウト（案W修正版） ----------------
+ * 2026-12-11 本人採用。5/7keys で土台 BGA がほぼ正方形のとき
+ * （5keys は 2026-12-12 本人指示で追加）、BGA を 914x914 へ
+ * 拡大し、曲情報はフッターへ統合する。右パネルはゲージ右端
+ * ＋40 から右マージン 1860 まで（7keys: 648..1860 で左右
+ * ぼかし余白 149px ずつ、5keys: レーン総幅 378 のため
+ * 540..1860 で左右 203px ずつ。BGA 自体はどちらも 914）。
+ * PGREAT〜POOR の判定カウントは右ぼかし帯の右下へ縦配置し、
+ * 背景輝度に応じて文字色を連続補間する（スクリムは
+ * 2026-12-12 本人指示で撤廃）。譜面側は従来レイアウトの
+ * まま。16:9 等の従来レイアウトは変更しない。9keys（PMS）と
+ * DP（10/14）は対象外（DP はレーンが広く右パネル幅が
+ * 大きく変わるため） */
+
+int playview_square_bga_layout(const BmsChart *c, const BgaBank *bank,
+                               int *out_w, int *out_h)
+{
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (!c || !bank || (c->key_mode != 5 && c->key_mode != 7))
+        return 0;
+    /* 土台レイヤーの代表画像 = 最初の土台イベントで読み込めた
+     * もの。譜面内で比率が混在しても演奏中に枠を切り替えない */
+    for (int i = 0; i < c->bga_count; i++) {
+        const BmsBgaEvent *e = &c->bga[i];
+        if (e->kind != BMS_BGA_BASE) continue;
+        int id = e->bmp;
+        if (id < 0 || id >= BMS_MAX_DEFS || !bank->loaded[id]) continue;
+        const BgaImage *img = &bank->images[id];
+        int w = img->src_w > 0 ? img->src_w : img->w;
+        int h = img->src_h > 0 ? img->src_h : img->h;
+        if (w <= 0 || h <= 0) continue;
+        if (out_w) *out_w = w;
+        if (out_h) *out_h = h;
+        double aspect = (double)w / (double)h;
+        return aspect >= 0.9 && aspect <= 1.1;
+    }
+    return 0;
+}
+
+/* 判定カウント背後の背景輝度（0..255）。ぼかし拡散モード
+ * では、描画済みの ambient 縮小画像のうちカウント矩形
+ * （x=1729..1842 / y=566..926）に対応する部分の平均輝度を
+ * 使う。右パネル（area）は 5keys と 7keys で左端・幅が
+ * 違うため、area 基準で換算する。画面の読み戻しはせず、
+ * 縮小画像の該当画素（約150画素）を読むだけなので
+ * 毎フレームでも軽い。ambient が無い／他モードのときは
+ * モードごとの地色から決める（オレンジ単色・柑橘グラデ・
+ * 淡色は明るい地として扱い、従来モードは映像が全面に
+ * 伸びるため暗い地として扱う） */
+static double pv_square_counts_bg_lum(PlayView *pv,
+                                      const SDL_Rect *area)
+{
+    if (pv->margin_mode != 4) {
+        if (pv->margin_mode == 0) return 0.0;
+        return 200.0;
+    }
+    if (!pv->ambient_valid || pv->ambient_w <= 0 || pv->ambient_h <= 0)
+        return 0.0;
+    const double ax = area->x, ay = area->y;
+    const double aw = area->w, ah = area->h;
+    int x0 = (int)((1729.0 - ax) / aw * pv->ambient_w);
+    int x1 = (int)((1842.0 - ax) / aw * pv->ambient_w);
+    int y0 = (int)((566.0 - ay) / ah * pv->ambient_h);
+    int y1 = (int)((926.0 - ay) / ah * pv->ambient_h);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > pv->ambient_w) x1 = pv->ambient_w;
+    if (y1 > pv->ambient_h) y1 = pv->ambient_h;
+    double sum = 0.0;
+    int n = 0;
+    for (int y = y0; y < y1; y++) {
+        for (int x = x0; x < x1; x++) {
+            const unsigned char *q =
+                pv->ambient_px + ((size_t)y * pv->ambient_w + x) * 4;
+            sum += 0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2];
+            n++;
+        }
+    }
+    return n > 0 ? sum / n : 0.0;
+}
+
+/* 判定カウント縦配置（右ぼかし帯の右下。帯は 7keys で
+ * 1711..1860、5keys で 1657..1860。カウント矩形は右端
+ * 基準で両者共通）。
+ * ラベル17px / 数値30px bold の2段組み x 5行、pitch72、
+ * 下端926。数値は等幅描画で右揃えし、値が変わっても
+ * 桁位置が動かないようにする。
+ * グラデーションスクリムは撤廃し（2026-12-12 本人指示）、
+ * 代わりに背後の背景輝度に応じて文字色を連続補間する
+ * （同日、2値切替から滑らかな補間へ）。平滑化した輝度を
+ * 中心128・幅14のシグモイドに通してブレンド率とし、明地用
+ * の濃色系と暗地用の明色系を混ぜる。線形補間だと中間輝度
+ * で文字と背景が同化する時間が長くなるため、シグモイドで
+ * 中心付近だけ速く横切り、両端では色をほぼ固定する。
+ * 従来フッターの判定カウントは判定種別で色分けせず
+ * ラベル=muted／数値=ink なので、ここでもその階層を保つ。
+ * 色はテクスチャのカラーモジュレーションで付くため、
+ * 毎フレーム変えても文字テクスチャの再生成は起きない */
+static void pv_draw_square_counts(PlayView *pv, Judge *jg,
+                                  const SDL_Rect *area)
+{
+    static const char *labels[5] = {
+        "PGREAT", "GREAT", "GOOD", "BAD", "POOR"
+    };
+    const int x0 = 1729, x1 = 1842, pitch = 72, top = 566;
+    double lum = pv_square_counts_bg_lum(pv, area);
+    if (pv->counts_lum_smooth < 0.0)
+        pv->counts_lum_smooth = lum;
+    else
+        pv->counts_lum_smooth += (lum - pv->counts_lum_smooth) * 0.12;
+    /* ブレンド率 t: 0=明色文字（暗地）/ 1=濃色文字（明地） */
+    const double t = 1.0 / (1.0 + exp(-(pv->counts_lum_smooth - 128.0)
+                                      / 14.0));
+    const Uint8 lab_r = (Uint8)(222.0 + (90.0 - 222.0) * t + 0.5);
+    const Uint8 lab_g = (Uint8)(216.0 + (85.0 - 216.0) * t + 0.5);
+    const Uint8 lab_b = (Uint8)(208.0 + (80.0 - 208.0) * t + 0.5);
+    const Uint8 val_r = (Uint8)(255.0 + (26.0 - 255.0) * t + 0.5);
+    const Uint8 val_g = (Uint8)(255.0 + (21.0 - 255.0) * t + 0.5);
+    const Uint8 val_b = (Uint8)(255.0 + (18.0 - 255.0) * t + 0.5);
+    for (int i = 0; i < 5; i++) {
+        int y = top + i * pitch;
+        if (pv->font)
+            fontjp_draw(pv->font, pv->ren, x0, y, labels[i], 17,
+                        lab_r, lab_g, lab_b);
+        if (pv->bold) {
+            char buf[32];
+            snprintf(buf, sizeof buf, "%d", jg->count[i]);
+            int w = pv_tab_width(pv->bold, buf, 30);
+            pv_draw_tab(pv->bold, pv->ren, x1 - w, y + 21, buf, 30,
+                        val_r, val_g, val_b);
+        }
+        if (i < 4)
+            fill_rect(pv, x0, y + pitch - 10, x1 - x0, 1,
+                      val_r, val_g, val_b, 70);
+    }
+}
+
+/* max_w に収まるまでサイズを落として描く（下限でも入らなければ
+ * fontjp_draw_fit で切り詰める）。長い曲名が右情報域へ
+ * 食い込まないための対策 */
+static void pv_draw_fit_shrink(FontJp *f, SDL_Renderer *ren,
+                               int x, int y, int max_w, const char *s,
+                               int size, int min_size,
+                               Uint8 r, Uint8 g, Uint8 b)
+{
+    if (!f || !s || !s[0] || max_w <= 0) return;
+    while (size > min_size && fontjp_text_width(f, s, size) > max_w)
+        size -= 2;
+    fontjp_draw_fit(f, ren, x, y, max_w, s, size, r, g, b);
+}
+
+/* 1:1 レイアウトのフッター（2026-12-12 本人指示で再整理）:
+ * 左は BPM（旧 TIME ラベルの位置）＋進行バー＋経過/総時間、
+ * 中央左に曲名44px＋アーティスト24px（左端は BGA パネル
+ * 左端。5keys 540 / 7keys 648）、右情報は
+ * ジャンル名のみ（右端1660、アーティスト行に右揃え）、
+ * 右端 SCORE（1860）。罫線はコンテンツ辺 60..1860（y=954）。
+ * モード・難易度と NOTES は 2026-12-12 本人指示で表示を
+ * 撤廃した（16:9 側も同様）。演奏時間は左の経過/総時間に
+ * 含まれる。
+ *
+ * デザイン精査（2026-12-12）で揃えたグリッド:
+ *   文字サイズ階層は 44（曲名/SCORE値）/ 24（アーティスト）/
+ *   20（メタ: BPM・経過時間・ジャンル・MEASURE行）/
+ *   17（SCOREラベル・判定カウントのラベル）に統一。
+ *   従来は経過時間19px・アーティスト22pxが階層から外れ、
+ *   フッター各要素の下端が 1038〜1056 とばらついていた。
+ *   上段（BPM / SCOREラベル）はベースラインを揃え
+ *   （20px上端970 / 17px上端973）、下段（経過時間20px上端
+ *   1027 / アーティスト24px上端1024 / ジャンル20px上端1027）
+ *   もベースラインを揃える。進行バーは BPM 行と経過時間行の
+ *   間の中央（y=1004、高さ8）。曲名の最大幅は固定760pxを
+ *   やめ、SCORE列の左端（右情報の右端1660）から決める */
+static void pv_draw_square_footer(PlayView *pv, const BmsChart *c,
+                                  Judge *jg, double pos,
+                                  const char *title_u8,
+                                  const char *artist_u8,
+                                  const char *genre_u8,
+                                  int panel_x)
+{
+    FontJp *g_font = pv->font, *g_bold = pv->bold;
+    SDL_Renderer *g_ren = pv->ren;
+    char buf[2048];
+    fill_rect(pv, 60, 954, 1800, 1,
+              pv->pal_line[0], pv->pal_line[1], pv->pal_line[2], 255);
+
+    /* 左: BPM（旧 TIME ラベルの位置。TIME の文言は削除し、
+     * 進行バーと経過/総時間で時間情報は残る） */
+    if (g_font) {
+        snprintf(buf, sizeof buf, "BPM %.0f", bms_bpm_at(c, pos));
+        pv_draw_tab(g_font, g_ren, 60, 970, buf, 20, COL_MUTED);
+    }
+    double prog = c->duration_ms > 0 ? pos / c->duration_ms : 0.0;
+    if (prog < 0) prog = 0;
+    if (prog > 1) prog = 1;
+    /* 進行バーは曲名左端（パネル左端）の手前で終わる。
+     * 7keys は従来どおり 60..608（幅548）、5keys は
+     * パネル左端540に合わせて 60..500（幅440）に短くなる
+     * （2026-12-12 本人指示: バーは短くなってもよい） */
+    const int bar_w = panel_x - 40 - 60;
+    fill_rect(pv, 60, 1004, bar_w, 8,
+              pv->pal_timebar[0], pv->pal_timebar[1], pv->pal_timebar[2],
+              255);
+    fill_rect(pv, 60, 1004, (int)(bar_w * prog), 8, COL_ORANGE, 255);
+    int mm = (int)(pos / 60000), ss = (int)(pos / 1000) % 60;
+    int dm = (int)(c->duration_ms / 60000);
+    int ds = (int)(c->duration_ms / 1000) % 60;
+    if (mm < 0) { mm = 0; ss = 0; }
+    snprintf(buf, sizeof buf, "%d:%02d / %d:%02d", mm, ss, dm, ds);
+    if (g_font) pv_draw_tab(g_font, g_ren, 60, 1027, buf, 20, COL_MUTED);
+
+    /* 譜面下のスペース（キーキャップ下端 y=892 〜 フッター
+     * 罫線 y=954）の帯: 左詰めで MEASURE のみ（モード・
+     * 難易度と NOTES は 2026-12-12 本人指示で撤廃）。
+     * 左端はレーン左端 x=60 基準で、下の BPM とも揃う。
+     * 縦は帯の中央（20px 文字の上端 y=912） */
+    if (g_font) {
+        snprintf(buf, sizeof buf, "MEASURE %03d / %03d",
+                 pv_current_measure(c, pos) + 1, c->measure_count);
+        pv_draw_tab(g_font, g_ren, 60, 912, buf, 20, COL_MUTED);
+    }
+
+    /* 右情報はジャンル名のみ。アーティスト行に右揃え
+     * （右端1660は SCORE 列との間隔を保つ従来の辺）。
+     * 先に幅を測り、アーティストの最大幅をジャンルの左端
+     * から決める */
+    int genre_left = 1660;
+    if (g_font && genre_u8[0]) {
+        genre_left = 1660 - fontjp_text_width(g_font, genre_u8, 20);
+        fontjp_draw(g_font, g_ren, genre_left, 1027, genre_u8, 20,
+                    COL_MUTED);
+    }
+
+    /* 中央左: 曲名＋アーティスト。左端は BGA パネル左端に
+     * 合わせる（2026-12-12 本人指示。5keys は540、7keys は
+     * 648）。曲名は SCORE 列（右端1660）まで、アーティスト
+     * はジャンルと重ならない幅まで */
+    pv_draw_fit_shrink(g_bold, g_ren, panel_x, 966,
+                       1660 - panel_x - 24,
+                       title_u8, 44, 24, COL_INK);
+    pv_draw_fit_shrink(g_font, g_ren, panel_x, 1024,
+                       genre_left - panel_x - 24, artist_u8,
+                       24, 16, COL_INK);
+
+    /* 右端: SCORE（ラベルは BPM 行とベースラインを揃える） */
+    if (g_font) {
+        int w = fontjp_text_width(g_font, "SCORE", 17);
+        fontjp_draw(g_font, g_ren, 1860 - w, 973, "SCORE", 17, COL_MUTED);
+    }
+    if (g_bold) {
+        snprintf(buf, sizeof buf, "%d", judge_score(jg));
+        int w = pv_tab_width(g_bold, buf, 44);
+        pv_draw_tab(g_bold, g_ren, 1860 - w, 1000, buf, 44, COL_INK);
+    }
+}
+
 /* ---------------- 生成・破棄 ---------------- */
 
 PlayView *playview_create(SDL_Renderer *ren)
@@ -710,6 +1003,7 @@ PlayView *playview_create(SDL_Renderer *ren)
     pv->ren = ren;
     pv->margin_mode = 4;
     pv->header_mode = 1;
+    pv->counts_lum_smooth = -1.0;
     pv->ambient_src_id = -1;
     pv->ambient_src_since = -1.0;
     pv->avg_src_id = -1;
@@ -998,20 +1292,24 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
 
     fill_rect(pv, 0, 0, W, H, pv->pal_bg[0], pv->pal_bg[1], pv->pal_bg[2], 255);
 
-    /* ヘッダーレス化（本人指示 2026-12-06、A/B 比較用）: 上部
-     * ヘッダーバー（ロゴ／曲名／ジャンル／キーモード／SP Lv）は
-     * 両パターンとも描かない。曲情報は BGA 下のタイトルブロック
-     * へ一本化し（後段）、キーモード・難易度は header_mode が
-     * B（移す）のときだけ MEASURE 行の右端へ移す。A（消す）
-     * では表示しない。ヘッダーが無くなった分、レーンと BGA は
+    /* 1:1 BGA レイアウト（案W修正版）か。代表画像で判定する
+     * ため演奏中に切り替わらない。右パネル左端はゲージ位置
+     * から決まるため 5keys（レーン総幅 378）と 7keys（486）
+     * で異なるが、BGA 914x914 と右端基準の判定カウント・
+     * フッター座標は共通 */
+    const int square = playview_square_bga_layout(c, bank, NULL, NULL);
+    /* 譜面側（レーン・ゲージ・判定・コンボ・キーキャップ）は
+     * 1:1 レイアウトでも従来どおり。案I由来の白レーンパネルは
+     * 2026-12-12 の本人指摘で撤去した */
+
+    /* ヘッダーレス化（本人指示 2026-12-06）: 上部ヘッダーバー
+     * （ロゴ／曲名／ジャンル／キーモード／SP Lv）は描かない。
+     * 曲情報は BGA 下のタイトルブロックへ一本化する（後段）。
+     * キーモード・難易度と NOTES は 2026-12-12 本人指示で
+     * 表示を撤廃したため、旧 header_mode 設定（A/B）は
+     * 意味を失い、設定 UI も撤去した（config キーは互換の
+     * ため残置）。ヘッダーが無くなった分、レーンと BGA は
      * 上端マージン 36 まで詰める（従来 lane_y=96） */
-    char mode_label[24];
-    if (c->key_mode == 9)
-        snprintf(mode_label, sizeof mode_label, "9KEYS PMS");
-    else if (c->key_mode == 10 || c->key_mode == 14)
-        snprintf(mode_label, sizeof mode_label, "%dKEYS DP", c->key_mode);
-    else
-        snprintf(mode_label, sizeof mode_label, "%dKEYS", c->key_mode);
 
     /* レーン（キー数別レイアウト） */
     const int lane_x = 60, lane_y = 36, lane_h = HS_LANE_HEIGHT_PX,
@@ -1387,7 +1685,9 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
         bga_area.x = gx + gw + 40;
         bga_area.y = lane_y;
         bga_area.w = W - 60 - bga_area.x;
-        bga_area.h = bga_area.w * 9 / 16;
+        /* 1:1 レイアウトでは右パネル全体（36..950、高さ914）を
+         * BGA 領域にし、正方形 BGA が 914x914 で中央に入る */
+        bga_area.h = square ? 914 : bga_area.w * 9 / 16;
     }
     {
         /* BGA は譜面定義の通常経路のみ描く。BGA 定義が無い譜面への
@@ -1402,20 +1702,19 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
         SDL_Rect fr = bga_area;
         SDL_RenderDrawRect(g_ren, &fr);
     }
+    if (square) pv_draw_square_counts(pv, jg, &bga_area);
 
     /* BGA 下のスタック: 上から タイトルブロック → 罫線＋
      * 情報ストリップ（MEASURE）。横ゲージ撤廃（2026-12-06）
      * で横帯は無くなり、ストリップは常時表示になった。
      * タイトルブロック（ヘッダーレス化 2026-12-06 で復活）:
      * 曲名（大）／アーティスト（左）＋メタ行（右: ジャンル／
-     * BPM／NOTES／演奏時間）。BPM はここへ一本化しフッター
-     * からは外した（重複回避。モック版と同じ扱い）。NOTES も
-     * ここへ移したためストリップには置かない（ストリップは
-     * MEASURE のみ）。header_mode=B（移す）のときだけ、
-     * MEASURE 行の右端にキーモード＋難易度を出す（本人指示
-     * 2026-12-06: タイトル行右から小節数の行の右端へ移動）。
-     * A（消す）では出さない。入らない要素は省略する */
-    {
+     * BPM／演奏時間）。BPM はここへ一本化しフッターからは
+     * 外した（重複回避。モック版と同じ扱い）。キーモード・
+     * 難易度と NOTES は 2026-12-12 本人指示で表示を撤廃した
+     * （ストリップは MEASURE のみ）。入らない要素は省略する。
+     * 1:1 レイアウトでは曲情報はフッターへ統合するため描かない */
+    if (!square) {
         const int bx = bga_area.x, bw = bga_area.w;
         const int stack_bottom = 950;
         int cy = bga_area.y + bga_area.h + 16;
@@ -1424,17 +1723,26 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
         fill_rect(pv, bx, cy, bw, 1, pv->pal_line[0], pv->pal_line[1], pv->pal_line[2], 255);
         cy += 14;
         if (g_bold)
-            fontjp_draw(g_bold, g_ren, bx, cy, title_u8, 40, COL_INK);
+            fontjp_draw(g_bold, g_ren, bx, cy, title_u8, 44, COL_INK);
         cy += 54;
+        /* 5/7keys は 2026-12-12 本人指示で情報配置を 1:1 側と
+         * 揃えた: BPM はフッター左（旧 TIME 位置）へ、右端の
+         * 演奏時間は撤廃（経過/総時間はフッター左に残る）、
+         * ジャンル名は MEASURE 行の右端へ。アーティスト行の
+         * 右側は空く。9/10/14keys は従来どおりメタ行に
+         * ジャンル／BPM／演奏時間を出す */
+        const int sp_info = (c->key_mode == 5 || c->key_mode == 7);
         if (g_font) {
             fontjp_draw(g_font, g_ren, bx, cy, artist_u8, 24, COL_INK);
-            int dm = (int)(c->duration_ms / 60000);
-            int ds = (int)(c->duration_ms / 1000) % 60;
-            snprintf(buf, sizeof buf, "%s   BPM %.0f   NOTES %d   %d:%02d",
-                     genre_u8, bms_bpm_at(c, pos), c->note_count, dm, ds);
-            int mw = pv_tab_width(g_font, buf, 19);
-            pv_draw_tab(g_font, g_ren, bx + bw - mw, cy + 3, buf, 19,
-                        COL_MUTED);
+            if (!sp_info) {
+                int dm = (int)(c->duration_ms / 60000);
+                int ds = (int)(c->duration_ms / 1000) % 60;
+                snprintf(buf, sizeof buf, "%s   BPM %.0f   %d:%02d",
+                         genre_u8, bms_bpm_at(c, pos), dm, ds);
+                int mw = pv_tab_width(g_font, buf, 20);
+                pv_draw_tab(g_font, g_ren, bx + bw - mw, cy + 4, buf, 20,
+                            COL_MUTED);
+            }
         }
         cy += 38;
         if (cy + 30 <= stack_bottom && g_font) {
@@ -1442,15 +1750,11 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
             cy += 10;
             snprintf(buf, sizeof buf, "MEASURE %03d / %03d",
                      pv_current_measure(c, pos) + 1, c->measure_count);
-            pv_draw_tab(g_font, g_ren, bx, cy, buf, 19, COL_MUTED);
-            if (pv->header_mode == 1) {
-                /* B（移す）: キーモード・難易度を MEASURE 行の
-                 * 右端へ（タイトル行右から移動。2026-12-06） */
-                snprintf(buf, sizeof buf, "%s   SP Lv%d", mode_label,
-                         c->playlevel);
-                int mw = fontjp_text_width(g_font, buf, 19);
-                fontjp_draw(g_font, g_ren, bx + bw - mw, cy, buf, 19,
-                            COL_MUTED);
+            pv_draw_tab(g_font, g_ren, bx, cy, buf, 20, COL_MUTED);
+            if (sp_info && genre_u8[0]) {
+                int gw2 = fontjp_text_width(g_font, genre_u8, 20);
+                fontjp_draw(g_font, g_ren, bx + bw - gw2, cy, genre_u8,
+                            20, COL_MUTED);
             }
         }
     }
@@ -1461,9 +1765,14 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
      * 2026-12-06: SCORE 一本に。EX の計算・内部保持・検証ログ
      * 出力は従来どおり残す）。BPM はヘッダーレス化（2026-12-06）
      * で BGA 下タイトルブロックへ一本化し、フッターからは外した
-     * （重複回避） */
+     * （重複回避）。1:1 レイアウトでは専用フッターに差し替える */
+    if (square) {
+        pv_draw_square_footer(pv, c, jg, pos,
+                              title_u8, artist_u8, genre_u8,
+                              bga_area.x);
+    } else {
     const int fy = 972;
-    fill_rect(pv, 40, fy - 18, W - 80, 1, pv->pal_line[0], pv->pal_line[1], pv->pal_line[2], 255);
+    fill_rect(pv, 60, fy - 18, W - 120, 1, pv->pal_line[0], pv->pal_line[1], pv->pal_line[2], 255);
     {
         char buf[128];
 
@@ -1494,11 +1803,11 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
          * 「重ならない」保証は等幅側でも維持される */
         int w_score_max = g_bold ? 6 * pv_digit_adv(g_bold, 44) : 108;
         int w_cnt_max = g_bold ? 4 * pv_digit_adv(g_bold, 30) : 48;
-        int w_lab_max = g_font ? fontjp_text_width(g_font, "PGREAT", 16)
+        int w_lab_max = g_font ? fontjp_text_width(g_font, "PGREAT", 17)
                                : 43;
         int poor_w = w_cnt_max;
         if (g_font) {
-            int lw = fontjp_text_width(g_font, "POOR", 16);
+            int lw = fontjp_text_width(g_font, "POOR", 17);
             if (lw > poor_w) poor_w = lw;
         }
         int pitch = (w_cnt_max > w_lab_max ? w_cnt_max : w_lab_max) + 50;
@@ -1520,11 +1829,25 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
                                                  g_bold, "0", 44)
                                            : 22);
 
-        /* 左: 演奏時間（TIME ラベル＋進行バー＋経過/総時間）。
+        /* 左: 演奏時間（進行バー＋経過/総時間）と上段ラベル。
          * バーは上記センター配置の左ブロックで、長さは
          * スコア帯の全幅 band_w と同じ。judge_x は最悪ケース
-         * 固定なので、バーがグループへ食い込むことはない */
-        if (g_font) fontjp_draw(g_font, g_ren, time_x, fy, "TIME", 17, COL_MUTED);
+         * 固定なので、バーがグループへ食い込むことはない。
+         * 上段は 5/7keys では TIME 文言を撤廃して BPM 表示に
+         * 置き換える（2026-12-12 本人指示、1:1 側と同じ扱い。
+         * 20px で判定ラベル17pxとベースラインを揃えるため
+         * 上端は fy-2）。9/10/14keys は従来どおり TIME */
+        if (g_font) {
+            if (c->key_mode == 5 || c->key_mode == 7) {
+                snprintf(buf, sizeof buf, "BPM %.0f",
+                         bms_bpm_at(c, pos));
+                pv_draw_tab(g_font, g_ren, time_x, fy - 2, buf, 20,
+                            COL_MUTED);
+            } else {
+                fontjp_draw(g_font, g_ren, time_x, fy, "TIME", 17,
+                            COL_MUTED);
+            }
+        }
         double prog = c->duration_ms > 0 ? pos / c->duration_ms : 0.0;
         if (prog < 0) prog = 0;
         if (prog > 1) prog = 1;
@@ -1534,7 +1857,7 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
         int dm = (int)(c->duration_ms / 60000), ds = (int)(c->duration_ms / 1000) % 60;
         if (mm < 0) { mm = 0; ss = 0; }
         snprintf(buf, sizeof buf, "%d:%02d / %d:%02d", mm, ss, dm, ds);
-        if (g_font) pv_draw_tab(g_font, g_ren, time_x, fy + 48, buf, 19, COL_MUTED);
+        if (g_font) pv_draw_tab(g_font, g_ren, time_x, fy + 48, buf, 20, COL_MUTED);
 
         /* 右: 判定内訳（5種）。開始位置 judge_x と間隔 pitch は
          * 上で最悪ケースから固定した値。値はインク中心を
@@ -1546,7 +1869,7 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
         const int cnt_ink_c = g_bold
             ? fontjp_text_ink_center(g_bold, "0", 30) : 15;
         for (int i = 0; i < 5; i++) {
-            if (g_font) fontjp_draw(g_font, g_ren, xx, fy, labels[i], 16,
+            if (g_font) fontjp_draw(g_font, g_ren, xx, fy, labels[i], 17,
                                     COL_MUTED);
             snprintf(buf, sizeof buf, "%d", jg->count[i]);
             if (g_bold)
@@ -1571,6 +1894,7 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
                         COL_MUTED);
         }
     }
+    } /* !square フッター */
 
     /* オートプレイ中の常時表示（右上マージン）。状態が画面で
      * 分かるようにする（2026-12-08 本人依頼: プレイ中の

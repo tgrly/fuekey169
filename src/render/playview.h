@@ -78,6 +78,15 @@ void playview_set_key_config(PlayView *pv, const Config *cfg);
 void playview_set_scratch_pos(PlayView *pv, int key_mode, int right);
 int  playview_scratch_pos(const PlayView *pv, int key_mode);
 
+/* 1:1 BGA 向けレイアウト（案W修正版、2026-12-11 本人採用）を
+ * 適用するか。対象は 7keys のみで、土台レイヤーの代表画像
+ * （最初の土台イベントで読み込めたもの）のアスペクト比が
+ * 0.9〜1.1 のとき 1。演奏中に枠を切り替えないため、現在の
+ * 表示画像ではなく代表画像で判定する。out_w/out_h には代表
+ * 画像の寸法（無ければ 0）を返す。診断ログ用に公開する */
+int playview_square_bga_layout(const BmsChart *c, const BgaBank *bank,
+                               int *out_w, int *out_h);
+
 /* 1フレーム描画する。論理座標は 1920x1080 固定
  * （呼び出し側で SDL_RenderSetLogicalSize を設定すること） */
 void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,

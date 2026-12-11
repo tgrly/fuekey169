@@ -17,7 +17,6 @@ struct SettingsView: View {
     @State private var autoOpenLibrary = false
     @State private var darkMode = false
     @State private var marginMode = 4
-    @State private var headerMode = 1
     @State private var hispeed = 1.0
     @State private var hsMode = 0
     @State private var displayTimeMs = 1905
@@ -428,15 +427,6 @@ struct SettingsView: View {
                 }
                 .onChange(of: marginMode) { AppSettings.setBgaMarginMode($0) }
             }
-            row(L("プレイ画面の情報"), note: L("ヘッダーは両方とも無し（A＝キーモード・難易度を出さない / B＝小節数の行の右端へ移す）")) {
-                Picker("", selection: $headerMode) {
-                    Text(L("A（消す）")).tag(0)
-                    Text(L("B（移す）")).tag(1)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 180)
-                .onChange(of: headerMode) { AppSettings.setHeaderMode($0) }
-            }
             row(L("ダークモード"), note: L("UI とプレイ画面の配色")) {
                 HStack(spacing: 10) {
                     MSIcon(name: "dark_mode", size: 18)
@@ -602,7 +592,6 @@ struct SettingsView: View {
         autoOpenLibrary = AppSettings.autoOpenLibrary
         darkMode = AppSettings.darkMode
         marginMode = AppSettings.bgaMarginMode
-        headerMode = AppSettings.headerMode
         hispeed = AppSettings.hispeed
         hsMode = AppSettings.hsMode
         displayTimeMs = AppSettings.displayTimeMs
