@@ -28,6 +28,7 @@ export FUEKEY169_SDL2_PREFIX="$SDL_PREFIX"
 
 echo "== generate bridge headers (from src/core, src/library, src/render, src/platform)"
 GEN="Sources/CFuekeyCore/headers_gen"
+rm -rf "$GEN"
 mkdir -p "$GEN"
 for h in bms.h bmson.h judge.h sjis.h sjis_table.h player.h rewind.h \
          sound.h loadprog.h pathutil.h; do
