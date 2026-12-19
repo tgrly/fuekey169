@@ -31,7 +31,9 @@ struct RootView: View {
     @State private var lastResult: PlayResultData?
     @State private var playKey = 0 // リトライ時に PlayView を作り直すキー
     /// プレイリスト連続再生のキューと現在位置（空 = 単曲
-    /// プレイ）。次曲がある間はリザルトを出さずに進み、最後の
+    /// プレイ）。次曲がある間はリザルトを出さずに進み（STAGE
+    /// FAILED、すなわち cleared でない場合も同様に次曲へ進む。
+    /// 2026-12-19 本人決定）、最後の
     /// 曲の後はリザルト画面を表示する。中断・ロード失敗／
     /// キャンセルでは即破棄し、最後の曲のリザルトから選曲へ
     /// 戻る時点でも破棄する
@@ -73,8 +75,10 @@ struct RootView: View {
     init() {
         // アイコンフォント（Material Symbols）を最初に登録する
         MSFont.registerIfNeeded()
+#if DEBUG || FUEKEY169_DEV_HOOKS
         // 開発用: 環境変数 FUEKEY169_START_LIBRARY=1 で選曲画面から
-        // 起動する（SSH 経由の表示確認などで使う）
+        // 起動する（SSH 経由の表示確認などで使う）。
+        // 配布ビルドでは無効で、常にタイトル画面から起動する
         let env = ProcessInfo.processInfo.environment
         if let chart = env["FUEKEY169_PLAY_CHART"], !chart.isEmpty {
             // 開発用: 指定譜面を直接プレイする（SSH 経由の通し確認用。
@@ -96,6 +100,9 @@ struct RootView: View {
         } else {
             _screen = State(initialValue: .title)
         }
+#else
+        _screen = State(initialValue: .title)
+#endif
     }
 
     var body: some View {
@@ -131,12 +138,14 @@ struct RootView: View {
                 // 経由で選曲画面へ戻る）
                 clearPlaylistQueue()
             }
+#if DEBUG || FUEKEY169_DEV_HOOKS
             // 開発用直接プレイ経路: セッションが無ければ開始する
             if screen == .play, playLoad.session == nil,
                let song = playSong {
                 playLoad.begin(song: song, autoplay: playAutoplay,
                                groupID: nil)
             }
+#endif
         }
         .onChange(of: screen) { _ in
             // config の現在値へ寄せ直す（トグル変更は setDarkMode
@@ -229,6 +238,9 @@ struct RootView: View {
     /// 曲終了時の処理。プレイリスト連続再生で次曲がある場合は
     /// リザルト画面を出さず、ベストスコア記録（autoplay 時は
     /// しない）と BGM テール停止だけ行って次曲ロードへ進む。
+    /// cleared かどうか（STAGE FAILED か）は分岐条件にしない。
+    /// 最後の曲で STAGE FAILED の場合は、従来どおりリザルト
+    /// 画面（FAILED 表示）を出す。
     /// プレイ画面に留まるため、次曲のロード進捗は
     /// PlayGuideView のロードバーに出る。最後の曲（と単曲
     /// プレイ）は従来どおりリザルト画面へ進み、ベストスコア

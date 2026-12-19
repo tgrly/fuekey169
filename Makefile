@@ -17,6 +17,11 @@
 
 CC      ?= gcc
 CFLAGS  ?= -std=c99 -Wall -Wextra -O2
+# Makefile はコア検証（テスト）用ビルドのみ。C コア側の開発用
+# 環境変数フック（FUEKEY_SND_*、FUEKEY169_UPSCALE_CACHE 等。
+# src/core/devhooks.h 参照）はテストが依存するため常に有効化する。
+# 配布ビルド（app/macos/build_app.sh の release）では無効
+override CFLAGS += -DFUEKEY169_DEV_HOOKS
 CORE    := src/core/bms.c src/core/bmson.c src/core/judge.c src/core/player.c \
            src/core/rewind.c \
            src/core/sjis.c src/core/pathutil.c src/core/sound.c \

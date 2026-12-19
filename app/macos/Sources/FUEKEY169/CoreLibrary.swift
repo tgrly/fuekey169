@@ -192,19 +192,19 @@ enum AppSettings {
         try? FileManager.default.createDirectory(
             atPath: cacheDir, withIntermediateDirectories: true)
         // アップスケール済みキャッシュの置き場所をゲーム側
-        // （movie.c の探索順1位 = 環境変数）へ知らせる。
+        // （movie.c の探索順1位）へブリッジ API で知らせる。
         // プレイ開始経路はすべて loadConfig を通るので、ここで
         // 設定すれば変換済み映像が次のプレイから使われる。
-        // ON/OFF 制御（2026-12-08）: 設定が ON のときだけ環境
-        // 変数を張り、OFF では外して元映像で再生させる
+        // ON/OFF 制御（2026-12-08）: 設定が ON のときだけ
+        // 置き場所を渡し、OFF では解除して元映像で再生させる
         let upscaleDir = cacheDir + "/upscale"
         try? FileManager.default.createDirectory(
             atPath: upscaleDir, withIntermediateDirectories: true)
         fuekey169_config_load(configURL.path)
         if AppSettings.upscaleMode != 0 {
-            setenv("FUEKEY169_UPSCALE_CACHE", upscaleDir, 1)
+            fuekey169_set_upscale_cache_dir(upscaleDir)
         } else {
-            unsetenv("FUEKEY169_UPSCALE_CACHE")
+            fuekey169_set_upscale_cache_dir(nil)
         }
     }
 

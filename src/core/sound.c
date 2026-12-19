@@ -12,6 +12,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "sound.h"
+#include "devhooks.h"
 #include "loadprog.h"
 #include "pathutil.h"
 
@@ -380,9 +381,9 @@ static uint64_t qoa_rd64(const uint8_t *p)
  * して製品変換を行わない（フック側の変換が素通りになる） */
 static int snd_qoa_product_enabled(void)
 {
-    const char *e = getenv("FUEKEY_SND_QOA");
+    const char *e = FUEKEY_DEV_GETENV("FUEKEY_SND_QOA");
     if (e && strcmp(e, "0") == 0) return 0;
-    const char *a = getenv("FUEKEY_SND_ADPCM_TEST");
+    const char *a = FUEKEY_DEV_GETENV("FUEKEY_SND_ADPCM_TEST");
     if (a && a[0]) return 0;
     return 1;
 }
@@ -598,7 +599,7 @@ static int ogg_voice_limit(void)
     pthread_mutex_lock(&g_ogg_env_mutex);
     static int limit = OGG_VOICE_MAX;
     static char seen[16] = "\x01";   /* 初回は必ず不一致になる値 */
-    const char *env = getenv("FUEKEY_SND_OGG_SLOTS");
+    const char *env = FUEKEY_DEV_GETENV("FUEKEY_SND_OGG_SLOTS");
     const char *cur = env ? env : "";
     if (strcmp(cur, seen) != 0) {
         snprintf(seen, sizeof(seen), "%s", cur);
@@ -657,7 +658,7 @@ static int ogg_pool_enabled(void)
     pthread_mutex_lock(&g_ogg_env_mutex);
     static int enabled = 1;
     static char seen[16] = "\x01";   /* 初回は必ず不一致になる値 */
-    const char *env = getenv("FUEKEY_SND_OGG_POOL");
+    const char *env = FUEKEY_DEV_GETENV("FUEKEY_SND_OGG_POOL");
     const char *cur = env ? env : "";
     if (strcmp(cur, seen) != 0) {
         snprintf(seen, sizeof(seen), "%s", cur);
@@ -676,7 +677,7 @@ static int ogg_dec_cache_limit(void)
     pthread_mutex_lock(&g_ogg_env_mutex);
     static int limit = OGG_DEC_CACHE_DEFAULT;
     static char seen[16] = "\x01";
-    const char *env = getenv("FUEKEY_SND_OGG_CACHE");
+    const char *env = FUEKEY_DEV_GETENV("FUEKEY_SND_OGG_CACHE");
     const char *cur = env ? env : "";
     if (strcmp(cur, seen) != 0) {
         snprintf(seen, sizeof(seen), "%s", cur);
@@ -1094,7 +1095,7 @@ void sound_fastpath_override(int on)
 static int g_fastpath_env = 1;
 static void snd_fastpath_env_init(void)
 {
-    const char *e = getenv("FUEKEY_SND_NOFASTPATH");
+    const char *e = FUEKEY_DEV_GETENV("FUEKEY_SND_NOFASTPATH");
     g_fastpath_env = (e && strcmp(e, "1") == 0) ? 0 : 1;
 }
 static int snd_fastpath_enabled(void)
@@ -3038,7 +3039,7 @@ typedef struct {
 
 static int snd_qoacache_enabled(void)
 {
-    const char *e = getenv("FUEKEY_SND_QOACACHE");
+    const char *e = FUEKEY_DEV_GETENV("FUEKEY_SND_QOACACHE");
     return !(e && e[0] == '0');
 }
 
@@ -3060,7 +3061,7 @@ static void snd_qoacache_base_init(void)
 
 static const char *snd_qoacache_base(void)
 {
-    const char *env = getenv("FUEKEY_QOACACHE_DIR");
+    const char *env = FUEKEY_DEV_GETENV("FUEKEY_QOACACHE_DIR");
     if (env && env[0]) return env;
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, snd_qoacache_base_init);
@@ -3076,7 +3077,7 @@ static void snd_qoacache_ensure_dir(void)
 {
     /* env 指定時は基底が変わり得るため once にせず毎回 mkdir する
      * （既存ディレクトリへの mkdir は EEXIST で無害） */
-    const char *env = getenv("FUEKEY_QOACACHE_DIR");
+    const char *env = FUEKEY_DEV_GETENV("FUEKEY_QOACACHE_DIR");
     if (env && env[0]) {
         mkdir(env, 0777);
         return;
@@ -4619,7 +4620,7 @@ void bank_stream_stats(const SoundBank *bank, SoundStreamStats *out)
  * FUEKEY_SND_PREREAD=0 で無効化できる */
 static int snd_preread_enabled(void)
 {
-    const char *e = getenv("FUEKEY_SND_PREREAD");
+    const char *e = FUEKEY_DEV_GETENV("FUEKEY_SND_PREREAD");
     return !(e && e[0] == '0');
 }
 
@@ -4668,7 +4669,7 @@ static int bank_load_streaming(SoundBank *bank, const BmsChart *chart,
     bank->st_chart = chart;
     /* 予算（テスト/診断用に環境変数で上書き可） */
     bank->st_budget = SOUND_STREAM_BUDGET_BYTES;
-    const char *be = getenv("FUEKEY_SND_BUDGET");
+    const char *be = FUEKEY_DEV_GETENV("FUEKEY_SND_BUDGET");
     if (be && be[0]) {
         long v = strtol(be, NULL, 10);
         if (v >= 65536) bank->st_budget = (size_t)v;
@@ -4835,7 +4836,7 @@ static int adpcm_test_id_listed(const char *env, int id)
 static void snd_ogg_test_map(unsigned char out[BMS_MAX_DEFS])
 {
     memset(out, 0, BMS_MAX_DEFS);
-    const char *env = getenv("FUEKEY_SND_OGG_TEST");
+    const char *env = FUEKEY_DEV_GETENV("FUEKEY_SND_OGG_TEST");
     if (!env || !env[0]) return;
     if (strcmp(env, "all") == 0) {
         memset(out, 1, BMS_MAX_DEFS);
@@ -4911,7 +4912,7 @@ static int bank_load_full(SoundBank *bank, const BmsChart *chart,
      * 読み込み直後に ADPCM ステレオ形式へ変換して格納する。
      * 未指定の通常実行には一切影響しない */
     {
-        const char *env = getenv("FUEKEY_SND_ADPCM_TEST");
+        const char *env = FUEKEY_DEV_GETENV("FUEKEY_SND_ADPCM_TEST");
         if (env && env[0]) {
             int all = strcmp(env, "all") == 0;
             for (int id = 0; id < BMS_MAX_DEFS; id++) {
@@ -4951,7 +4952,7 @@ static int bank_load_full(SoundBank *bank, const BmsChart *chart,
      * 製品変換の後では、残った形式0/2（BGM-only の WAV や
      * サイズガードで残ったキー音）が対象になる */
     {
-        const char *env = getenv("FUEKEY_SND_QOA_TEST");
+        const char *env = FUEKEY_DEV_GETENV("FUEKEY_SND_QOA_TEST");
         if (env && env[0]) {
             int all = strcmp(env, "all") == 0;
             int n = 0;
@@ -5017,7 +5018,7 @@ int bank_load(SoundBank *bank, const BmsChart *chart, char *err, size_t err_size
      * 分割読み込みへ倒す（下記の mem_tight 判定） */
     size_t *est = (size_t *)calloc(BMS_MAX_DEFS, sizeof(size_t));
     int *preason = (int *)calloc(BMS_MAX_DEFS, sizeof(int));
-    const char *force_env = getenv("FUEKEY_SND_STREAM_FORCE");
+    const char *force_env = FUEKEY_DEV_GETENV("FUEKEY_SND_STREAM_FORCE");
     int force = force_env && force_env[0] && force_env[0] != '0';
     int streaming = 0;
     if (est && preason) {

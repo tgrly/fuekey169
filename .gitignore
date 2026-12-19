@@ -10,10 +10,14 @@
 /app/macos/FUEKEY169.app/
 /app/macos/.build/
 
-# デザイン検討モック・出所未確認フォント・内部レポート
+# デザイン検討モック・内部レポート
 /assets/mock/
-/assets/fonts/
 /assets/optimization/
+# 生成映像用フォント32書体は Google Fonts (SIL OFL 1.1) と確認済みのため
+# ライセンス原文とあわせてリポジトリに同梱する（assets/fonts/gb/licenses/README.md）
+/assets/fonts/*
+!/assets/fonts/gb/
+!/assets/fonts/gb/**
 
 # テスト出力（曲名・BGA入りスクリーンショット）
 /tests/output/

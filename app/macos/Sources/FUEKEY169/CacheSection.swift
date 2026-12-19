@@ -37,10 +37,15 @@ enum CacheStore {
         pattern: #"(__[a-z0-9]+\.mp4|__realesr[^/]*__x[0-9]+__[0-9a-f]{16}\.(mp4|png)(\.json)?)$"#)
 
     private static var qoaCacheDir: String {
+        // FUEKEY_QOACACHE_DIR は開発用フックで、配布ビルドでは
+        // C 側（sound.c）も読まない。表示・削除先がずれないよう
+        // ここでも同じ条件でだけ参照する
+        #if DEBUG || FUEKEY169_DEV_HOOKS
         if let env = ProcessInfo.processInfo
             .environment["FUEKEY_QOACACHE_DIR"], !env.isEmpty {
             return env
         }
+        #endif
         return FileManager.default.currentDirectoryPath + "/qoacache"
     }
 

@@ -10,6 +10,7 @@
  * JudgeEvent.wav（＋ゴースト add_wav）を mixer_play で鳴らす。
  */
 #include "game.h"
+#include "devhooks.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,7 +44,8 @@
 #define GAUGE_HIST_MAX 3600
 #define COMBO_BREAK_MAX 512
 
-/* ---- ログ（stdout と、環境変数 FUEKEY169_PLAY_LOG のファイルへ） ---- */
+/* ---- ログ（stdout とファイルへ。出力先は既定で App Support 配下の
+ * play.log、開発ビルドでは環境変数 FUEKEY169_PLAY_LOG で上書き可） ---- */
 /* 次曲プリロード（バックグラウンドスレッド）からも書くため、
  * オープンと書き込みは mutex で直列化する */
 static FILE *g_log_fp = NULL;
@@ -52,7 +54,7 @@ static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static void game_log_open_locked(void)
 {
     if (g_log_fp) return;
-    const char *path = getenv("FUEKEY169_PLAY_LOG");
+    const char *path = FUEKEY_DEV_GETENV("FUEKEY169_PLAY_LOG");
     if (!path || !*path) {
         /* GUI 起動（open / Finder）では stdout が捨てられ、SDL_Log も
          * 実機の unified log に残らなかった（2026-12-06 のキー未達

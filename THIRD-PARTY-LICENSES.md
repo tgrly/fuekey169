@@ -110,9 +110,8 @@ SOFTWARE.
 - 著作権: Copyright (C) 2026 tigerlily (tgrly)。
   Powered by GOT TO BE REAL, ZIDOEIZO
 - ライセンス: 本体と同じ GPL-3.0（リポジトリ `tools/zidoeizo/`）
-- 生成映像用フォント32書体はリポジトリに含まれず、ビルド時に
-  `assets/fonts/gb/` から配置して同梱する（手順は
-  `BUILDING.md`）
+- 生成映像用フォント32書体は下記「Google Fonts 32 書体
+  （生成映像用）」のとおり
 
 ## フォント / アイコン
 
@@ -139,6 +138,32 @@ SOFTWARE.
   `tools/logogen/fonts/licenses/`）。取得元は
   同ディレクトリの `README.md` に記録
 - 書体自体は改変していない（サブセット化もしていない）
+
+### Google Fonts 32 書体（生成映像用）
+- 書体: Anton / Antonio / Archivo Black / Archivo /
+  Libre Barcode 39 / Barlow Condensed / Bebas Neue /
+  Big Shoulders Display / Bowlby One / Bungee Outline /
+  DM Serif Display / Flow Block / Flow Circular / Inter Tight /
+  JetBrains Mono / Josefin Sans / Major Mono Display / Monoton /
+  M PLUS 1p / Oswald / Rampart One / Redacted / RocknRoll One /
+  Rubik Glitch / Rubik Mono One / Shippori Mincho B1 /
+  Silkscreen / Space Mono / Syne / Train One / Unbounded /
+  Zen Kaku Gothic New
+- 用途: 土台 BGA が無い譜面への生成映像（ZIDOEIZO）の文字描画
+  （`Contents/Resources/zidoeizo/fonts/`、リポジトリでは
+  `assets/fonts/gb/`）
+- ライセンス: SIL Open Font License 1.1（全32書体。
+  2026-12-19 に Google Fonts 公式リポジトリ `google/fonts` の
+  `ofl/<family>/OFL.txt` とフォント内の著作権表示を照合して確認）
+- 原文: `zidoeizo/fonts/licenses/` 配下に書体ごとの
+  `<ファイル名>-OFL.txt`（.app 内は
+  `Contents/Resources/zidoeizo/fonts/licenses/`、リポジトリでは
+  `assets/fonts/gb/licenses/`）。取得元とハッシュは同ディレクトリの
+  `README.md` に記録
+- 備考: フォントファイルはサブセット（ラテン系は cmap 約200字、
+  日本語系は約3,400字）であり、フルセットではない。
+  Reserved Font Name の宣言がある書体は Bowlby One /
+  Josefin Sans / Monoton と、DM Serif Display（'Source' のみ）
 
 ## OS 標準フレームワーク
 

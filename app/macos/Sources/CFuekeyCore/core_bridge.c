@@ -3591,6 +3591,11 @@ void fuekey169_bga_assets_release(void)
     }
 }
 
+void fuekey169_set_upscale_cache_dir(const char *dir)
+{
+    movie_set_upscale_cache_dir(dir);
+}
+
 int fuekey169_upscale_find(const char *orig_path, char *out, int out_size)
 {
     if (!orig_path || !out || out_size <= 0) return 0;

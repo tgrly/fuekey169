@@ -580,6 +580,12 @@ const FuekeyBgaAsset *fuekey169_bga_asset_at(int idx);
 /* 列挙結果を解放する */
 void fuekey169_bga_assets_release(void);
 
+/* アップスケール済みキャッシュの置き場所をゲーム側へ知らせる
+ * （探索順の最優先。NULL / 空文字で解除）。従来の環境変数
+ * FUEKEY169_UPSCALE_CACHE による受け渡しの置き換えで、環境変数
+ * 自体は開発ビルドでのみ読まれる */
+void fuekey169_set_upscale_cache_dir(const char *dir);
+
 /* orig_path（動画素材）に対するアップスケール済みキャッシュを
  * ゲーム側と同じ規則で探す。見つかれば out に書いて 1 */
 int fuekey169_upscale_find(const char *orig_path, char *out, int out_size);

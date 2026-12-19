@@ -52,14 +52,14 @@ LICENSE files for the full warranty disclaimer.*
 
 - Apple Silicon 搭載 Mac（M1 以降）。Intel Mac では動作しません
 - macOS 13.0（Ventura）以降
-- バージョン 0.1.3。未署名・未公証のため、初回起動時に macOS の
+- バージョン 0.1.4。未署名・未公証のため、初回起動時に macOS の
   許可手順が必要です（下記）
 - 曲データは同梱されていません。別途用意した譜面フォルダが必要です
 
 ## インストール
 
 [Releases](https://github.com/tgrly/fuekey169/releases) から
-`FUEKEY169-0.1.3.zip` をダウンロードし、展開して出てきた
+`FUEKEY169-0.1.4.zip` をダウンロードし、展開して出てきた
 `FUEKEY169.app` を「アプリケーション」フォルダへドラッグします。
 
 本アプリは Apple の公証を受けていないため、初回起動時は macOS の
@@ -106,4 +106,4 @@ GPL-3.0 が許諾するのはソフトウェアの利用・改変・再配布で
 
 ## クレジット
 
-- 開発協力 — Muse（Meta の AI アシスタント）
+- 開発協力 — Muse（Meta の AI アシスタント）、gemini neon（Google の AI モデル）

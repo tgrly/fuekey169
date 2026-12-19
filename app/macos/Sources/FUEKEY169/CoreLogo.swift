@@ -44,9 +44,13 @@ enum LogoGenTools {
             let bundled = res + "/logogen-runtime/bin/python3"
             if fm.isExecutableFile(atPath: bundled) { return bundled }
         }
+#if DEBUG || FUEKEY169_DEV_HOOKS
         let dev = NSHomeDirectory()
             + "/fuekey169-build/logogen-runtime/bin/python3"
         return fm.isExecutableFile(atPath: dev) ? dev : nil
+#else
+        return nil
+#endif
     }
 
     /// 生成スクリプト本体（フォントはスクリプト隣の fonts/）。
@@ -63,9 +67,13 @@ enum LogoGenTools {
            fm.fileExists(atPath: bundled) {
             return bundled
         }
+#if DEBUG || FUEKEY169_DEV_HOOKS
         let dev = NSHomeDirectory()
             + "/fuekey169-build/fuekey169/tools/logogen/make_title_logos.py"
         return fm.fileExists(atPath: dev) ? dev : nil
+#else
+        return nil
+#endif
     }
 
     static var isAvailable: Bool { pythonPath != nil && scriptPath != nil }

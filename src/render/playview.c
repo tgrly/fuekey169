@@ -53,11 +53,24 @@ struct PlayView {
     /* 生成映像ミス割り込みの状態。判定時刻は jpos（判定
      * オフセット込み）基準で描画位置とずれるため、ミス
      * カウントの増加を描画側で検出して譜面位置で計時する。
-     * 次の判定が GREAT 等でも 240ms 完走させる */
+     * 次の判定が GREAT 等でも 200ms 完走させる */
     int miss_seen_count;
     int miss_seen_bad;
     int miss_kind;          /* -1=なし */
     double miss_start_pos;
+    /* ミス割り込みレイヤーの意匠（2026-12-19 本人決定:
+     * A=タイポ帯 / D=警告ストライプ枠）。PlayView はプレイ
+     * 開始（game_begin_load）ごとに生成されるため、生成時に
+     * ランダムに選び、そのプレイ中は固定する */
+    int miss_style;         /* 0=A / 1=D */
+    /* 割り込み発火時点の生成映像の2色（2026-12-19 本人要望:
+     * 完全に2値化された zidoeizo に同期させる）。表示中
+     * フレームを発火時に1回だけ間引きサンプルして支配色
+     * （地）と第2色（要素色）を拾い、この2色だけを使う。
+     * 拾えなければ valid=0 で割り込み自体を出さない */
+    Uint8 miss_pal_dom[3];  /* 支配色（地） */
+    Uint8 miss_pal_fg[3];   /* 第2色（要素色） */
+    int miss_pal_valid;
     /* スクラッチの画面位置（config の scratch_pos_5 / _7。
      * 0=左端（既定）/ 1=右端。対象は 5/7keys のみ）。
      * playview_set_key_config で Config から取り込む */
@@ -717,14 +730,318 @@ static void pv_render_bga(PlayView *pv, BgaBank *bank, const BgaState *st,
     SDL_RenderSetClipRect(pv->ren, NULL);
 }
 
-/* 生成映像（ZIDOEIZO）へのミス割り込み要素（2026-12-19
- * 本人指示）: BAD / POOR / EMPTY POOR の判定直後 240ms だけ、
- * BGA 領域へグリッチ帯（横帯数本＋枠フラッシュ）を重ねて、
- * BGA 側でもミスが分かるようにする。表示側の矩形描画のみで
- * 生成映像の描画スレッド・テキスト面積予算には触れないため
- * 負荷はほぼ増えない。連続ミスでは最新判定で再発火するだけ
- * で、帯の本数・不透明度に上限があるため破綻しない。
+/* 生成映像（ZIDOEIZO）へのミス割り込みレイヤー（2026-12-19
+ * 本人指示）: BAD / POOR / EMPTY POOR の判定直後 200ms だけ、
+ * 1:1 生成映像の上に同じ比率で割り込み要素を重ねて、BGA 側
+ * でもミスが分かるようにする。意匠は本人選定の2案をプレイ
+ * 開始時にランダムで選び、そのプレイ中は固定する（判定ごと
+ * には変えない。選択は playview_create）:
+ *   A=タイポ帯（斜め色帯に POOR / BAD 大文字）
+ *   D=警告ストライプ枠（斜線フレーム＋角ラベル）
+ * 色は発火時点の生成映像の2色だけを使い、その反転で
+ * 構成する完全2値化（2026-12-19 本人要望。警告色の混色や
+ * 濃度差は目立ちすぎるため使わない。POOR/BAD の区別は
+ * 文字と形状の差のみ）。2色が拾えない場合（ほぼ一色）は
+ * 割り込み自体を出さない。表示側の矩形・
+ * テキスト描画のみで生成映像の描画スレッド・テキスト面積
+ * 予算には触れないため負荷はほぼ増えない。連続ミスでは
+ * 最新判定で再発火するだけで、要素数・不透明度に上限が
+ * あるため破綻しない。
  * 通常 BGA（土台がライブ注入画像でない）では出さない */
+
+/* --- 割り込み色の生成映像2色への同期 ---
+ * zidoeizo は2色パレット＋濃度（要素の不透明度）で描かれ、
+ * 色変化は8拍フェードで混ざる。パレット自体を Swift/JS
+ * 側から受け渡す代わりに、表示中フレーム（ライブ注入
+ * サーフェス）を発火時に1回だけ間引きサンプルして支配色と
+ * 第2色を拾う。濃度でブレンド済みの実表示色なので、フェード
+ * 中でもその瞬間の濃さに追随し、描画・判定スレッドを
+ * 塞がない（約96×96点の走査のみ、発火時のみ） */
+
+static double pv_rgb_lum(const Uint8 c[3])
+{
+    double v[3];
+    for (int i = 0; i < 3; i++) {
+        double s = c[i] / 255.0;
+        v[i] = s <= 0.03928 ? s / 12.92
+                            : pow((s + 0.055) / 1.055, 2.4);
+    }
+    return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+}
+
+static double pv_rgb_contrast(const Uint8 a[3], const Uint8 b[3])
+{
+    double x = pv_rgb_lum(a), y = pv_rgb_lum(b);
+    if (x < y) { double t = x; x = y; y = t; }
+    return (x + 0.05) / (y + 0.05);
+}
+
+/* 表示中フレームから支配色（地）と第2色（要素色）を拾う。
+ * 4bit/成分のヒストグラムで最頻色と、それから十分離れた
+ * 中で最も多い色を選ぶ。2色のコントラストが弱い場合
+ * （濃度が薄くほぼ一色、初期の黒フレーム等）は valid=0
+ * とし、割り込み自体を出さない（固定色は使わない） */
+static void pv_miss_sample_palette(PlayView *pv, const BgaImage *img)
+{
+    pv->miss_pal_valid = 0;
+    if (!img || !img->surf || !img->surf->pixels) return;
+    SDL_Surface *s = img->surf;
+    if (s->format->BytesPerPixel != 4 || s->w < 8 || s->h < 8)
+        return;
+    /* 描画スレッド専用の作業域（発火時のみ使う） */
+    static int cnt[4096];
+    static int sum[4096][3];
+    static int touched[4096];
+    int nt = 0;
+    long total = 0;
+    int step_x = s->w > 96 ? s->w / 96 : 1;
+    int step_y = s->h > 96 ? s->h / 96 : 1;
+    for (int y = 0; y < s->h; y += step_y) {
+        const unsigned char *row =
+            (const unsigned char *)s->pixels + (size_t)y * s->pitch;
+        for (int x = 0; x < s->w; x += step_x) {
+            Uint32 px;
+            memcpy(&px, row + (size_t)x * 4, 4);
+            Uint8 r, g, b, a;
+            SDL_GetRGBA(px, s->format, &r, &g, &b, &a);
+            if (a < 128) continue;
+            int bin = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+            if (cnt[bin] == 0) touched[nt++] = bin;
+            cnt[bin]++;
+            sum[bin][0] += r;
+            sum[bin][1] += g;
+            sum[bin][2] += b;
+            total++;
+        }
+    }
+    if (total > 0) {
+        int bin1 = -1;
+        for (int i = 0; i < nt; i++)
+            if (bin1 < 0 || cnt[touched[i]] > cnt[bin1])
+                bin1 = touched[i];
+        Uint8 dom[3], fg[3];
+        for (int i = 0; i < 3; i++)
+            dom[i] = (Uint8)(sum[bin1][i] / cnt[bin1]);
+        /* 第2色: 一定量以上ある中で支配色から最も離れた色。
+         * 濃度ブレンドの中間色（面積は大きいが地に近い）では
+         * なく、濃度100%の純色を拾うため。まず面積2%以上で
+         * 探し、無ければ0.5%以上まで緩める（候補選択と確定
+         * 条件のしきい値が食い違うと、ノイズ色が本命を
+         * 押しのけて割り込みが不発になるため統一する） */
+        int bin2 = -1;
+        for (int pass = 0; pass < 2 && bin2 < 0; pass++) {
+            long denom = pass == 0 ? 50 : 200;
+            double best = 4900.0;   /* 距離70の二乗 */
+            for (int i = 0; i < nt; i++) {
+                int bin = touched[i];
+                if (bin == bin1 || cnt[bin] * denom < total)
+                    continue;
+                double d2 = 0.0;
+                for (int k = 0; k < 3; k++) {
+                    double d = sum[bin][k] / (double)cnt[bin] - dom[k];
+                    d2 += d * d;
+                }
+                if (d2 > best) { best = d2; bin2 = bin; }
+            }
+        }
+        if (bin2 >= 0) {
+            for (int i = 0; i < 3; i++)
+                fg[i] = (Uint8)(sum[bin2][i] / cnt[bin2]);
+            if (pv_rgb_contrast(dom, fg) >= 1.7) {
+                memcpy(pv->miss_pal_dom, dom, 3);
+                memcpy(pv->miss_pal_fg, fg, 3);
+                pv->miss_pal_valid = 1;
+            }
+        }
+    }
+    for (int i = 0; i < nt; i++) {
+        cnt[touched[i]] = 0;
+        sum[touched[i]][0] = sum[touched[i]][1] =
+            sum[touched[i]][2] = 0;
+    }
+}
+
+/* 割り込みの配色は生成映像の2色そのものだけ:
+ *   dom = 支配色（地）、fg = 第2色（要素色）
+ * A案は fg の帯に dom の文字、D案は dom のフレーム地に
+ * fg のストライプ、という反転構成にする。警告色の混色・
+ * 濃度差・紙色/インク色への補正はしない（完全2値化） */
+
+/* 任意四角形の塗り（斜め帯・斜線ストライプ用）。失敗時は
+ * 外接矩形で代用する（要素が消えるよりはましなため） */
+static void pv_fill_quad(PlayView *pv, const SDL_FPoint pts[4],
+                         Uint8 r, Uint8 g, Uint8 b, Uint8 a)
+{
+    SDL_Vertex v[4];
+    for (int i = 0; i < 4; i++) {
+        v[i].position = pts[i];
+        v[i].color = (SDL_Color){ r, g, b, a };
+        v[i].tex_coord = (SDL_FPoint){ 0.0f, 0.0f };
+    }
+    static const int idx[6] = { 0, 1, 2, 0, 2, 3 };
+    if (SDL_RenderGeometry(pv->ren, NULL, v, 4, idx, 6) != 0) {
+        float x1 = pts[0].x, x2 = pts[0].x;
+        float y1 = pts[0].y, y2 = pts[0].y;
+        for (int i = 1; i < 4; i++) {
+            if (pts[i].x < x1) x1 = pts[i].x;
+            if (pts[i].x > x2) x2 = pts[i].x;
+            if (pts[i].y < y1) y1 = pts[i].y;
+            if (pts[i].y > y2) y2 = pts[i].y;
+        }
+        fill_rect(pv, (int)x1, (int)y1, (int)(x2 - x1) + 1,
+                  (int)(y2 - y1) + 1, r, g, b, a);
+    }
+}
+
+/* 割り込み文字を中心 (cx, cy) へ target_h の高さで描く。
+ * fontjp は pixel_size が 96 で頭打ちのため、96 で焼いた
+ * テクスチャを拡大して描く（線形補間は game.c のヒント）。
+ * max_w を超える場合は幅に合わせて縮める */
+static void pv_miss_draw_word(PlayView *pv, const char *word,
+                              double cx, double cy, double target_h,
+                              double max_w, double angle_deg,
+                              Uint8 r, Uint8 g, Uint8 b, Uint8 alpha)
+{
+    if (!pv->bold) return;
+    int tex_w = 0, tex_h = 0;
+    SDL_Texture *tex = fontjp_texture(pv->bold, pv->ren, word, 96,
+                                      &tex_w, &tex_h);
+    if (!tex || tex_w <= 0 || tex_h <= 0) return;
+    double scale = target_h / tex_h;
+    if (tex_w * scale > max_w) scale = max_w / tex_w;
+    int dw = (int)(tex_w * scale + 0.5);
+    int dh = (int)(tex_h * scale + 0.5);
+    if (dw < 1 || dh < 1) return;
+    SDL_SetTextureColorMod(tex, r, g, b);
+    SDL_SetTextureAlphaMod(tex, alpha);
+    SDL_Rect dst = { (int)(cx - dw / 2.0), (int)(cy - dh / 2.0),
+                     dw, dh };
+    SDL_RenderCopyEx(pv->ren, tex, NULL, &dst, angle_deg, NULL,
+                     SDL_FLIP_NONE);
+    /* fontjp_texture はキャッシュ共有のため mod を戻す */
+    SDL_SetTextureColorMod(tex, 255, 255, 255);
+    SDL_SetTextureAlphaMod(tex, 255);
+}
+
+/* A案: 斜め帯＋文字。帯は要素色 (fg)、文字と下縁の細帯は
+ * 支配色 (dom) の反転構成。帯は従来より細く短くして、
+ * 映像に溶け込む強さに留める */
+static void pv_miss_overlay_a(PlayView *pv, const SDL_Rect *rect,
+                              int poor)
+{
+    const double u = rect->w < rect->h ? rect->w : rect->h;
+    const double cx = rect->x + rect->w / 2.0;
+    const double cy = rect->y + rect->h / 2.0;
+    const double ang = -8.0 * 3.141592653589793 / 180.0;
+    const double dx = cos(ang), dy = sin(ang);   /* 帯の長手方向 */
+    const double nx = -dy, ny = dx;              /* 下向き法線 */
+    const double band_h = u * 0.17;
+    const double half_len = rect->w * 0.56;
+    const Uint8 *dom = pv->miss_pal_dom;
+    const Uint8 *fg = pv->miss_pal_fg;
+
+    /* 細帯（dom）→ 帯（fg）の順に描く。不透明のまま出し入れ
+     * する（フェードは中間色になるため使わない） */
+    const double stripe_h = u * 0.016;
+    for (int pass = 0; pass < 2; pass++) {
+        double off = pass == 0 ? band_h / 2.0 + stripe_h / 2.0 : 0.0;
+        double hh = (pass == 0 ? stripe_h : band_h) / 2.0;
+        double mx = cx + nx * off, my = cy + ny * off;
+        SDL_FPoint pts[4] = {
+            { (float)(mx - dx * half_len - nx * hh),
+              (float)(my - dy * half_len - ny * hh) },
+            { (float)(mx + dx * half_len - nx * hh),
+              (float)(my + dy * half_len - ny * hh) },
+            { (float)(mx + dx * half_len + nx * hh),
+              (float)(my + dy * half_len + ny * hh) },
+            { (float)(mx - dx * half_len + nx * hh),
+              (float)(my - dy * half_len + ny * hh) },
+        };
+        const Uint8 *c = pass == 0 ? dom : fg;
+        pv_fill_quad(pv, pts, c[0], c[1], c[2], 255);
+    }
+
+    /* 文字は帯と同じ角度で回して中央に置く（dom 色） */
+    pv_miss_draw_word(pv, poor ? "POOR" : "BAD", cx, cy,
+                      band_h * 0.85, rect->w * 0.66, -8.0,
+                      dom[0], dom[1], dom[2], 255);
+}
+
+/* D案: 斜線ストライプのフレーム＋右上の角ラベル。中央を
+ * 塞がない。フレーム地は dom、ストライプと内枠・ラベル
+ * 文字は fg。POOR は太枠＋内側の fg 枠、BAD は細枠のみ
+ * （区別は形状と文字のみ、色は同じ2色） */
+static void pv_miss_overlay_d(PlayView *pv, const SDL_Rect *rect,
+                              int poor)
+{
+    const double u = rect->w < rect->h ? rect->w : rect->h;
+    const Uint8 *dom = pv->miss_pal_dom;
+    const Uint8 *fg = pv->miss_pal_fg;
+    int fw = (int)(u * (poor ? 0.055 : 0.032));
+    if (fw < 3) fw = 3;
+    if (fw * 2 >= rect->w || fw * 2 >= rect->h) return;
+
+    /* フレーム4辺。まず dom を敷き、辺ごとにクリップして
+     * 45度の fg ストライプを重ねる */
+    SDL_Rect bars[4] = {
+        { rect->x, rect->y, rect->w, fw },
+        { rect->x, rect->y + rect->h - fw, rect->w, fw },
+        { rect->x, rect->y + fw, fw, rect->h - fw * 2 },
+        { rect->x + rect->w - fw, rect->y + fw, fw,
+          rect->h - fw * 2 },
+    };
+    const double period = u * 0.08;
+    const double stripe_w = period / 2.0;
+    for (int i = 0; i < 4; i++)
+        fill_rect(pv, bars[i].x, bars[i].y, bars[i].w, bars[i].h,
+                  dom[0], dom[1], dom[2], 255);
+    for (int i = 0; i < 4; i++) {
+        SDL_RenderSetClipRect(pv->ren, &bars[i]);
+        for (double s = rect->x - rect->h; s < rect->x + rect->w;
+             s += period) {
+            SDL_FPoint pts[4] = {
+                { (float)s, (float)rect->y },
+                { (float)(s + stripe_w), (float)rect->y },
+                { (float)(s + stripe_w + rect->h),
+                  (float)(rect->y + rect->h) },
+                { (float)(s + rect->h),
+                  (float)(rect->y + rect->h) },
+            };
+            pv_fill_quad(pv, pts, fg[0], fg[1], fg[2], 255);
+        }
+    }
+    SDL_RenderSetClipRect(pv->ren, rect);
+
+    /* POOR のみ内側の fg 枠 */
+    if (poor) {
+        int inset = fw + (int)(u * 0.018);
+        int th = (int)(u * 0.009);
+        if (th < 2) th = 2;
+        int x = rect->x + inset, y = rect->y + inset;
+        int w = rect->w - inset * 2, h = rect->h - inset * 2;
+        if (w > th * 2 && h > th * 2) {
+            fill_rect(pv, x, y, w, th, fg[0], fg[1], fg[2], 255);
+            fill_rect(pv, x, y + h - th, w, th,
+                      fg[0], fg[1], fg[2], 255);
+            fill_rect(pv, x, y + th, th, h - th * 2,
+                      fg[0], fg[1], fg[2], 255);
+            fill_rect(pv, x + w - th, y + th, th, h - th * 2,
+                      fg[0], fg[1], fg[2], 255);
+        }
+    }
+
+    /* 角ラベル: dom 地に fg 文字 */
+    int box_w = (int)(u * 0.22), box_h = (int)(u * 0.09);
+    int box_x = rect->x + rect->w - (int)(u * 0.09) - box_w;
+    int box_y = rect->y + (int)(u * 0.11);
+    fill_rect(pv, box_x, box_y, box_w, box_h,
+              dom[0], dom[1], dom[2], 255);
+    pv_miss_draw_word(pv, poor ? "POOR" : "BAD",
+                      box_x + box_w / 2.0, box_y + box_h / 2.0,
+                      box_h * 0.85, box_w * 0.9, 0.0,
+                      fg[0], fg[1], fg[2], 255);
+}
+
 static void pv_genbga_miss_overlay(PlayView *pv, BgaBank *bank,
                                    const BgaState *st,
                                    const SDL_Rect *area,
@@ -744,6 +1061,14 @@ static void pv_genbga_miss_overlay(PlayView *pv, BgaBank *bank,
             pv->miss_kind = jg->count[JUDGE_BAD] > pv->miss_seen_bad
                 ? JUDGE_BAD : JUDGE_POOR;
             pv->miss_start_pos = pos;
+            /* 発火時点の表示フレームから2色を拾い、200ms の
+             * 表示中は固定する（色変化フェードの途中で色が
+             * 泳がない。連続ミスではその都度拾い直す） */
+            const BgaImage *live = pv_primary_image(bank, st, NULL);
+            if (live && live->is_live)
+                pv_miss_sample_palette(pv, live);
+            else
+                pv->miss_pal_valid = 0;
         } else {
             pv->miss_kind = -1;
         }
@@ -752,48 +1077,26 @@ static void pv_genbga_miss_overlay(PlayView *pv, BgaBank *bank,
     }
     if (pv->miss_kind < 0) return;
     double age = pos - pv->miss_start_pos;
-    if (age < 0.0 || age >= 240.0) return;
+    if (age < 0.0 || age >= 200.0) return;
     const BgaImage *primary = pv_primary_image(bank, st, NULL);
     if (!primary || !primary->is_live) return;
 
-    double k = 1.0 - age / 240.0;   /* 1→0 の減衰 */
-    /* BAD はオレンジ、POOR 系は赤（判定色より強く出す） */
-    Uint8 cr = 220, cg = 38, cb = 38;
-    if (pv->miss_kind == JUDGE_BAD) { cr = 234; cg = 88; cb = 12; }
-    /* 帯の位置は発火時刻から決定的に散らす（毎フレーム
-     * 変わるとちらつくため、同一ミスでは固定。負値の
-     * unsigned 変換は未定義動作のため符号付きを経由する） */
-    unsigned int seed =
-        (unsigned int)(long long)(pv->miss_start_pos * 0.5)
-            * 2654435761u
-        + (unsigned int)pv->miss_kind * 97u;
-    SDL_RenderSetClipRect(pv->ren, area);
-    for (int i = 0; i < 4; i++) {
-        seed = seed * 1664525u + 1013904223u;
-        int y = area->y + (int)((seed >> 8) % (unsigned int)area->h);
-        int h = 10 + (int)((seed >> 20) % 22u);
-        int xoff = (int)((seed >> 14) % 65u) - 32;
-        Uint8 a = (Uint8)(150.0 * k);
-        fill_rect(pv, area->x + xoff, y, area->w, h, cr, cg, cb, a);
-        /* 帯の縁に細い明線を添えてグリッチらしくする */
-        fill_rect(pv, area->x - xoff, y + h, area->w, 3,
-                  255, 255, 255, (Uint8)(110.0 * k));
-    }
-    /* 枠フラッシュ（内側 6px） */
-    {
-        Uint8 a = (Uint8)(170.0 * k);
-        fill_rect(pv, area->x, area->y, area->w, 6, cr, cg, cb, a);
-        fill_rect(pv, area->x, area->y + area->h - 6, area->w, 6,
-                  cr, cg, cb, a);
-        /* 左右辺は上下辺と重なる四隅を避けて二重ブレンド
-         * しない */
-        if (area->h > 12) {
-            fill_rect(pv, area->x, area->y + 6, 6, area->h - 12,
-                      cr, cg, cb, a);
-            fill_rect(pv, area->x + area->w - 6, area->y + 6, 6,
-                      area->h - 12, cr, cg, cb, a);
-        }
-    }
+    /* 割り込みはパネル全体ではなく 1:1 映像そのものの上に
+     * 同じ比率で重ねる（余白のぼかし帯には掛けない） */
+    SDL_Rect rect;
+    pv_fit_rect(primary, area, &rect);
+    if (rect.w <= 0 || rect.h <= 0) return;
+
+    /* 2色が拾えていない（ほぼ一色）場合は出さない。
+     * 不透明のまま 200ms 出して消す（フェードは中間色に
+     * なるため使わず、zidoeizo の切り替えに寄せる） */
+    if (!pv->miss_pal_valid) return;
+    int poor = pv->miss_kind != JUDGE_BAD;
+    SDL_RenderSetClipRect(pv->ren, &rect);
+    if (pv->miss_style == 1)
+        pv_miss_overlay_d(pv, &rect, poor);
+    else
+        pv_miss_overlay_a(pv, &rect, poor);
     SDL_RenderSetClipRect(pv->ren, NULL);
 }
 
@@ -1077,6 +1380,18 @@ PlayView *playview_create(SDL_Renderer *ren)
     pv->header_mode = 1;
     pv->show_fast_slow = 1;   /* config の既定（ON）に合わせる */
     pv->miss_kind = -1;
+    /* ミス割り込みの意匠（A/D）をプレイ開始時にランダム決定
+     * する。PlayView は game_begin_load ごとに生成されるため
+     * ここで選べばプレイ中は固定になる。生成カウンタを混ぜ、
+     * 短時間に連続生成されても偏らないようにする */
+    {
+        static unsigned int s_miss_style_counter;
+        unsigned long long t = SDL_GetPerformanceCounter();
+        unsigned int h = (unsigned int)(t ^ (t >> 32))
+            + (++s_miss_style_counter) * 2654435761u
+            + SDL_GetTicks() * 97u;
+        pv->miss_style = (int)((h >> 16) & 1u);
+    }
     pv->counts_lum_smooth = -1.0;
     pv->ambient_src_id = -1;
     pv->ambient_src_since = -1.0;
@@ -1279,7 +1594,21 @@ void playview_fx_clear(PlayView *pv)
 {
     if (!pv) return;
     fx_clear(&pv->fx);
-    pv->miss_kind = -1;   /* グリッチ割り込みも消す（再通過で再出現させない） */
+    pv->miss_kind = -1;   /* ミス割り込みも消す（再通過で再出現させない） */
+}
+
+/* ミス割り込みレイヤーの意匠（0=A タイポ帯 / 1=D 警告
+ * ストライプ枠）。通常は playview_create がプレイ開始時に
+ * ランダムで決めるため、これはテスト等の直接指定用 */
+void playview_set_miss_style(PlayView *pv, int style)
+{
+    if (!pv) return;
+    pv->miss_style = style ? 1 : 0;
+}
+
+int playview_miss_style(const PlayView *pv)
+{
+    return pv ? pv->miss_style : 0;
 }
 
 int playview_dark_mode(const PlayView *pv)
@@ -1780,7 +2109,7 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
         BgaState st;
         bga_state_at(c, pos, last_poor_ms, &st);
         pv_render_bga(pv, bank, &st, &bga_area);
-        /* 生成映像時のみ、BAD/POOR 直後にグリッチ帯を割り込ませる */
+        /* 生成映像時のみ、BAD/POOR 直後に割り込みレイヤーを重ねる */
         pv_genbga_miss_overlay(pv, bank, &st, &bga_area, jg, pos);
     }
     {

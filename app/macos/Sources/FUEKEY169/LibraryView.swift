@@ -234,7 +234,11 @@ final class LibraryStore: ObservableObject {
     /// LibraryView の初期化で共有する
     static func resolveRoot() -> String? {
         let env = ProcessInfo.processInfo.environment["FUEKEY169_LIBRARY_PATH"] ?? ""
+#if DEBUG || FUEKEY169_DEV_HOOKS
         let fallback = NSHomeDirectory() + "/fuekey169-build/charts"
+#else
+        let fallback = ""
+#endif
         let candidates = [AppSettings.libraryPath, env, fallback]
         return candidates.first(where: {
             !$0.isEmpty && FileManager.default.fileExists(atPath: $0)

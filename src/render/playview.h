@@ -70,6 +70,13 @@ void playview_toast(PlayView *pv, const char *text, double now_ms);
 void playview_fx_hit(PlayView *pv, int lane, int kind);
 void playview_fx_clear(PlayView *pv);
 
+/* 生成映像へのミス割り込みレイヤーの意匠（0=A タイポ帯 /
+ * 1=D 警告ストライプ枠）。通常はプレイ開始（PlayView 生成）
+ * 時にランダムで決まり、そのプレイ中は固定される。これは
+ * テスト等の直接指定用 */
+void playview_set_miss_style(PlayView *pv, int style);
+int  playview_miss_style(const PlayView *pv);
+
 /* キーコンフィグを反映する（キーキャップのラベル表示用）。
  * レーン配置そのものは譜面の key_mode で決まる（5/7/9/10/14）。
  * 未設定時は config の既定配置で初期化される */

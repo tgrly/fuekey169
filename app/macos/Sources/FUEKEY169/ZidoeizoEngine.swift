@@ -56,6 +56,9 @@ enum ZidoeizoError: LocalizedError {
 
 /// リソース解決。流儀は CoreUpscale / CoreLogo と同じ:
 /// 環境変数 → .app 同梱（Resources/zidoeizo）→ 開発ツリー。
+/// 開発ツリー探索は開発ビルド（DEBUG または
+/// FUEKEY169_DEV_HOOKS 定義時）のみで、配布ビルドでは
+/// 同梱リソースだけを使う。
 /// レイアウト（同梱・環境変数指定時）:
 ///   <dir>/host.js, <dir>/js/*.js, <dir>/fonts/*.ttf
 /// 開発ツリーでは tools/zidoeizo/{host.js,js/} と assets/fonts/gb。
@@ -101,6 +104,7 @@ struct ZidoeizoResources {
             hostJSPath: host, jsDir: js, fontsDir: fonts)
     }
 
+#if DEBUG || FUEKEY169_DEV_HOOKS
     private static func devLayout(_ root: String) -> ZidoeizoResources? {
         let fm = FileManager.default
         let host = root + "/tools/zidoeizo/host.js"
@@ -112,17 +116,21 @@ struct ZidoeizoResources {
         return ZidoeizoResources(
             hostJSPath: host, jsDir: js, fontsDir: fonts)
     }
+#endif
 
     static func resolve() -> ZidoeizoResources? {
         if let env = ProcessInfo.processInfo
             .environment["FUEKEY169_ZIDOEIZO_DIR"], !env.isEmpty {
             if let r = bundledLayout(env) { return r }
+#if DEBUG || FUEKEY169_DEV_HOOKS
             if let r = devLayout(env) { return r }
+#endif
         }
         if let res = Bundle.main.resourcePath,
            let r = bundledLayout(res + "/zidoeizo") {
             return r
         }
+#if DEBUG || FUEKEY169_DEV_HOOKS
         let home = NSHomeDirectory()
         for root in [
             home + "/fuekey169-build/fuekey169",
@@ -130,6 +138,7 @@ struct ZidoeizoResources {
         ] {
             if let r = devLayout(root) { return r }
         }
+#endif
         return nil
     }
 }
@@ -675,6 +684,8 @@ final class ZidoeizoLiveSession {
 
     // MARK: - 開発用ベンチ
 
+#if DEBUG || FUEKEY169_DEV_HOOKS
+
     /// 開発用フック: 環境変数 FUEKEY169_ZIDOEIZO_BENCH=<秒数> があれば
     /// 固定パラメータ（seed はランダム、両サイズ共通）で size=576 と
     /// 720 のセッションを作り、実時間 30fps 相当のフレーム描画を
@@ -803,4 +814,8 @@ final class ZidoeizoLiveSession {
             achievedFps: Double(durationsMs.count)
                 / (Double(totalSlots) / fps))
     }
+#else
+    /// 配布ビルドでは開発用ベンチは無効（何もしない）
+    static func benchIfRequested() {}
+#endif
 }

@@ -59,7 +59,8 @@ bga へ統合した。方式選定の詳細は movie.h 先頭と phase2-log.md�
   movie_open_bga が原素材へフォールバックする
 - アップスケール済みキャッシュ（tools/upscale の命名規則
   `{stem}__{model}__x{scale}__{sha256先頭16}.mp4`）があれば優先。
-  探索順は環境変数 FUEKEY169_UPSCALE_CACHE → 素材隣接 → CWD
+  探索順は API で知らされた置き場所（movie_set_upscale_cache_dir）
+  → 環境変数 FUEKEY169_UPSCALE_CACHE（開発ビルドのみ）→ 素材隣接 → CWD
 - フレームは BgaImage.surf（RGBA32）に保持し、静止画と同じ
   フィット＋余白合成で描く。テクスチャはフレーム更新時に作り直す
 - BgaState に pos_ms / miss_since_ms を追加（動画の相対時刻計算用）

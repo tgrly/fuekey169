@@ -10,12 +10,14 @@
 
 #define _POSIX_C_SOURCE 200809L /* strdup */
 #include "movie.h"
+#include "devhooks.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <dirent.h>
+#include <pthread.h>
 
 #include "third_party/pl_mpeg.h"
 
@@ -232,6 +234,25 @@ int movie_frame_at(Movie *mv, double t_ms, SDL_Surface *target)
 /* アップスケール済みキャッシュの解決                                  */
 /* ------------------------------------------------------------------ */
 
+/* アプリ側（Swift）がブリッジ API 経由で知らせるキャッシュ置き場所。
+ * 従来は環境変数 FUEKEY169_UPSCALE_CACHE で受け渡していたが、開発用
+ * 環境変数フックの配布ビルド無効化に伴い API 化した。設定はプレイ
+ * 開始前（loadConfig）に行われ、探索はロード／プリロードの
+ * スレッドからも呼ばれるため mutex で直列化する */
+static char g_upscale_cache_dir[1600];
+static pthread_mutex_t g_upscale_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+
+void movie_set_upscale_cache_dir(const char *dir)
+{
+    pthread_mutex_lock(&g_upscale_cache_mu);
+    if (dir && *dir)
+        snprintf(g_upscale_cache_dir, sizeof g_upscale_cache_dir,
+                 "%s", dir);
+    else
+        g_upscale_cache_dir[0] = '\0';
+    pthread_mutex_unlock(&g_upscale_cache_mu);
+}
+
 /* dir 内で "{stem}__*{ext}" に一致する最初のエントリを探す */
 static int find_in_dir(const char *dir, const char *stem, const char *ext,
                        char *out, size_t out_size)
@@ -272,7 +293,15 @@ static int upscale_cache_find_ext(const char *orig_path, const char *ext,
     if (dot) *dot = '\0';
 
     char dir[1600];
-    const char *env = getenv("FUEKEY169_UPSCALE_CACHE");
+    /* 1. アプリ側が API で知らせた置き場所（探索順の最優先） */
+    pthread_mutex_lock(&g_upscale_cache_mu);
+    snprintf(dir, sizeof dir, "%s", g_upscale_cache_dir);
+    pthread_mutex_unlock(&g_upscale_cache_mu);
+    if (dir[0]) {
+        if (find_in_dir(dir, stem, ext, out, out_size)) return 1;
+    }
+    /* 2. 開発用環境変数（開発ビルドのみ。テストが使う） */
+    const char *env = FUEKEY_DEV_GETENV("FUEKEY169_UPSCALE_CACHE");
     if (env && *env) {
         if (find_in_dir(env, stem, ext, out, out_size)) return 1;
     }

@@ -4,6 +4,7 @@
  */
 
 #include "fontpath.h"
+#include "devhooks.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -112,7 +113,7 @@ int fontpath_find(int bold, char *out, size_t out_size)
     out[0] = '\0';
 
     /* 1. 環境変数の明示指定 */
-    const char *env = getenv(bold ? "FUEKEY169_FONT_BOLD" : "FUEKEY169_FONT");
+    const char *env = FUEKEY_DEV_GETENV(bold ? "FUEKEY169_FONT_BOLD" : "FUEKEY169_FONT");
     if (env && try_path(env, out, out_size)) return 1;
 
     /* 2. 同梱フォント（assets/fonts/） */

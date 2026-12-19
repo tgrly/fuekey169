@@ -185,13 +185,16 @@ struct ResultView: View {
                                                   result: result)
                 }
             }
+#if DEBUG || FUEKEY169_DEV_HOOKS
             // 開発用: SSH 経由の通し確認では、リザルト表示後に
-            // アプリを自動終了させる（FUEKEY169_QUIT_AFTER_RESULT=1）
+            // アプリを自動終了させる（FUEKEY169_QUIT_AFTER_RESULT=1）。
+            // 配布ビルドでは無効
             if ProcessInfo.processInfo.environment["FUEKEY169_QUIT_AFTER_RESULT"] == "1" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                     NSApp.terminate(nil)
                 }
             }
+#endif
         }
     }
 

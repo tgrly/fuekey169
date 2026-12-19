@@ -25,10 +25,12 @@
  *     キャッシュディレクトリから探し、あればそちらを優先して開く。
  *     開けなければ（未対応プラットフォーム/破損）原素材へフォール
  *     バックする。キャッシュディレクトリの探索順:
- *       1. 環境変数 FUEKEY169_UPSCALE_CACHE
- *       2. <原素材のディレクトリ>/cache/upscale
- *       3. <原素材のディレクトリ>/../cache/upscale
- *       4. カレントディレクトリの cache/upscale
+ *       1. movie_set_upscale_cache_dir で知らされた置き場所
+ *          （アプリ側が App Support 配下のキャッシュを渡す）
+ *       2. 環境変数 FUEKEY169_UPSCALE_CACHE（開発ビルドのみ）
+ *       3. <原素材のディレクトリ>/cache/upscale
+ *       4. <原素材のディレクトリ>/../cache/upscale
+ *       5. カレントディレクトリの cache/upscale
  *     注: C 側は sha256 を再計算しないため、一致判定は stem 前方一致＋
  *     拡張子まで（同 stem で内容が違うファイルが同居する場合は
  *     最初に見つかったものを使う）。完全なキー照合は残件。
@@ -55,6 +57,10 @@
 #include <stddef.h>
 
 typedef struct Movie Movie;
+
+/* アップスケール済みキャッシュの置き場所をアプリ側から知らせる。
+ * NULL / 空文字で解除（探索順1位が無くなる）。スレッドセーフ */
+void movie_set_upscale_cache_dir(const char *dir);
 
 /* 単一ファイルを拡張子で振り分けて開く。失敗は NULL */
 Movie *movie_open_file(const char *path);

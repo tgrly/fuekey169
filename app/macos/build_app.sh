@@ -31,7 +31,7 @@ GEN="Sources/CFuekeyCore/headers_gen"
 rm -rf "$GEN"
 mkdir -p "$GEN"
 for h in bms.h bmson.h judge.h sjis.h sjis_table.h player.h rewind.h \
-         sound.h loadprog.h pathutil.h; do
+         sound.h loadprog.h pathutil.h devhooks.h; do
     cp "../../src/core/$h" "$GEN/$h"
 done
 for h in library.h config.h i18n.h score.h favorites.h playlist.h; do
@@ -70,7 +70,20 @@ cp "../../src/core/third_party/stb_image.h" "$SRC/third_party/stb_image.h"
 cp "../../src/core/third_party/pl_mpeg.h" "$SRC/third_party/pl_mpeg.h"
 
 echo "== swift build ($CONFIG)"
-swift build -c "$CONFIG"
+# 開発用フック（生成映像ベンチ・開発ツリー探索パス・環境変数
+# による直接プレイ等と、C コア側のチューニング／テスト用
+# 環境変数 FUEKEY_SND_* 等）は debug ビルドでは自動で有効。
+# release でも計測したい場合は
+# FUEKEY169_DEV_HOOKS=1 ./build_app.sh で有効化できる。
+# 既定の release（配布）ビルドでは無効になる。
+# Swift 側は DEBUG / FUEKEY169_DEV_HOOKS、C 側は
+# FUEKEY169_DEV_HOOKS 定義で切り替える（src/core/devhooks.h）
+SWIFT_FLAGS=""
+if [ "$CONFIG" = "debug" ] || [ "${FUEKEY169_DEV_HOOKS:-0}" = "1" ]; then
+    SWIFT_FLAGS="-Xswiftc -DFUEKEY169_DEV_HOOKS -Xcc -DFUEKEY169_DEV_HOOKS"
+    echo "dev hooks: enabled ($CONFIG)"
+fi
+swift build -c "$CONFIG" $SWIFT_FLAGS
 
 echo "== assemble $APP"
 rm -rf "$APP"
@@ -182,12 +195,22 @@ mkdir -p "$APP/Contents/Resources/zidoeizo/js" \
 cp "../../tools/zidoeizo/host.js" \
    "$APP/Contents/Resources/zidoeizo/host.js"
 cp ../../tools/zidoeizo/js/*.js "$APP/Contents/Resources/zidoeizo/js/"
-# フォントはリポジトリに含まれない（.gitignore 対象）。
-# 新規 clone からのビルドでも止まらないよう、無ければ警告して
-# 続行する（その場合、生成映像はフォント未登録で無効化される）
+# フォント32書体は Google Fonts (SIL OFL 1.1) で、ライセンス原文と
+# あわせてリポジトリに同梱されている。無ければ警告して続行する
+# （その場合、生成映像はフォント未登録で無効化される）
 if ls ../../assets/fonts/gb/*.ttf >/dev/null 2>&1; then
     cp ../../assets/fonts/gb/*.ttf "$APP/Contents/Resources/zidoeizo/fonts/"
-    echo "bundled: zidoeizo js + host.js + fonts"
+    if ls ../../assets/fonts/gb/licenses/*-OFL.txt >/dev/null 2>&1; then
+        mkdir -p "$APP/Contents/Resources/zidoeizo/fonts/licenses"
+        cp ../../assets/fonts/gb/licenses/*-OFL.txt \
+           "$APP/Contents/Resources/zidoeizo/fonts/licenses/"
+        [ -f ../../assets/fonts/gb/licenses/README.md ] && \
+            cp ../../assets/fonts/gb/licenses/README.md \
+               "$APP/Contents/Resources/zidoeizo/fonts/licenses/"
+        echo "bundled: zidoeizo js + host.js + fonts + font licenses"
+    else
+        echo "WARNING: font licenses not found (fonts bundled without licenses)"
+    fi
 else
     echo "WARNING: assets/fonts/gb not found (zidoeizo fonts not bundled)"
 fi

@@ -21,6 +21,10 @@ struct PlaylistsView: View {
     /// 名前編集中のドラフト（nil = 非編集）
     @State private var editingName: String?
     @State private var renameFailed = false
+    // フォーカス喪失で確定に失敗した直後か（同じクリックで
+    // 「TOP」の action まで走り、理由表示を見せずに一覧へ
+    // 戻ってしまうのを防ぐ）
+    @State private var renameFailedOnFocusLoss = false
     @FocusState private var titleFocused: Bool
 
     private let ink = Color.juiceInk
@@ -46,6 +50,18 @@ struct PlaylistsView: View {
             .padding(.horizontal, 56)
             .padding(.vertical, 28)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            // macOS では空白部分のクリックで TextField の
+            // フォーカスが外れないため、編集中の空白クリックで
+            // 明示的にフォーカスを外して確定させる（確定自体は
+            // titleFocused の onChange が行う）。非編集中は
+            // ジェスチャ自体を無効化し、タイトルのダブルクリック
+            // 判定に干渉しない（.none は配下のジェスチャまで
+            // 無効化するため使わない）。ボタン・行など子要素の
+            // 操作が優先されるため、それらのクリックでは発火しない
+            .gesture(TapGesture().onEnded {
+                if editingName != nil { titleFocused = false }
+            }, including: editingName != nil ? .all : .subviews)
         }
         .background(Color.juiceBackground)
         .onAppear {
@@ -61,6 +77,12 @@ struct PlaylistsView: View {
                     self.selected = nil
                 }
             }
+        }
+        .onDisappear {
+            // タブ切替などで画面を離れる場合もフォーカス喪失と
+            // 同じく確定する（削除時は editingName を消して
+            // あるため確定しない）
+            if let selected { commitRename(selected) }
         }
         .onChange(of: collections.playlists) { names in
             refreshCounts()
@@ -147,7 +169,16 @@ struct PlaylistsView: View {
     private func detailHeader(_ name: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Button(action: {
-                editingName = nil
+                // 編集中に離れる場合はフォーカス喪失として確定
+                // する。重複・不正名で確定できなかった場合は
+                // 理由表示を見せるため詳細画面に留まる。
+                // フォーカス喪失側で先に失敗していた場合も
+                // 同じクリックでは離れない
+                if renameFailedOnFocusLoss {
+                    renameFailedOnFocusLoss = false
+                    return
+                }
+                guard commitRename(name) else { return }
                 renameFailed = false
                 selected = nil
             }) {
@@ -182,7 +213,9 @@ struct PlaylistsView: View {
                         .onChange(of: titleFocused) { focused in
                             // Esc キャンセル時はドラフトを先に
                             // 消してあるため、ここでは何もしない
-                            if !focused { commitRename(name) }
+                            if !focused, !commitRename(name) {
+                                renameFailedOnFocusLoss = true
+                            }
                         }
                         .frame(minWidth: 240, maxWidth: 480,
                                alignment: .leading)
@@ -197,7 +230,13 @@ struct PlaylistsView: View {
                     .font(.system(size: 13, weight: .regular, design: .monospaced))
                     .foregroundStyle(Color.juiceMuted)
                 Spacer()
-                Button(action: { playFrom(entryIndex: nil) }) {
+                Button(action: {
+                    // 編集中の再生開始もフォーカス喪失として
+                    // 確定を試みる（失敗しても再生は止めない。
+                    // 理由表示は戻ったときに見える）
+                    commitRename(name)
+                    playFrom(entryIndex: nil)
+                }) {
                     HStack(spacing: 6) {
                         MSIcon(name: "play_arrow", size: 17)
                         Text(L("再生"))
@@ -252,10 +291,13 @@ struct PlaylistsView: View {
                         song: byPath[entry.path],
                         isFirst: entry.index == 0,
                         isLast: entry.index == entries.count - 1,
-                        onMoveUp: { move(name, entry.index, -1) },
-                        onMoveDown: { move(name, entry.index, 1) },
-                        onRemove: { remove(name, entry.index) },
-                        onPlay: { playFrom(entryIndex: entry.index) })
+                        onMoveUp: { commitRename(name); move(selected ?? name, entry.index, -1) },
+                        onMoveDown: { commitRename(name); move(selected ?? name, entry.index, 1) },
+                        onRemove: { commitRename(name); remove(selected ?? name, entry.index) },
+                        onPlay: {
+                            commitRename(name)
+                            playFrom(entryIndex: entry.index)
+                        })
                     if entry.index < entries.count - 1 {
                         Rectangle().fill(Color.juiceHairline).frame(height: 1)
                     }
@@ -320,10 +362,16 @@ struct PlaylistsView: View {
         titleFocused = false
     }
 
-    private func commitRename(_ oldName: String) {
-        // 削除等で詳細画面を離れていたら確定しない
+    /// 編集中の名前を確定する。Enter・フォーカス喪失・画面を
+    /// 離れる操作のいずれからも呼ばれる。戻り値は「離れて
+    /// よいか」で、重複・不正名で確定できなかった場合だけ
+    /// false（理由表示のため画面に留まる用途）
+    @discardableResult
+    private func commitRename(_ oldName: String) -> Bool {
+        // 非編集中、または削除等で詳細画面を離れていたら
+        // 何もしない
         guard let draft = editingName, selected == oldName else {
-            return
+            return true
         }
         // フォーカス喪失時の再入で二重確定しないよう先に消す
         editingName = nil
@@ -331,17 +379,18 @@ struct PlaylistsView: View {
         let newName = draft
             .trimmingCharacters(in: .whitespacesAndNewlines)
         // 空文字と無変更は確定しない（元の名前のまま）
-        guard !newName.isEmpty, newName != oldName else { return }
+        guard !newName.isEmpty, newName != oldName else { return true }
         guard CoreCollections.renamePlaylist(oldName, newName) else {
             // 重複・不正名: 元の名前へ戻し、理由を表示する
             renameFailed = true
-            return
+            return false
         }
         renameFailed = false
         collections.refresh()
         selected = newName
         reload(newName)
         counts[oldName] = nil
+        return true
     }
 
     private func reload(_ name: String) {

@@ -17,10 +17,10 @@ import Foundation
 ///       {stem}__{model}__x{scale}__{sha256先頭16}.mp4（静止画は .png）
 ///       で置き、.json メタデータも併せて残す
 ///
-/// ゲーム側（movie.c）は環境変数 FUEKEY169_UPSCALE_CACHE を最優先で
-/// 探索する。AppSettings.loadConfig がその変数を上記キャッシュ
-/// フォルダへ向けるので、変換済みの曲は次のプレイから自動的に
-/// キャッシュ映像で再生される。
+/// ゲーム側（movie.c）は、AppSettings.loadConfig がブリッジ API
+/// （fuekey169_set_upscale_cache_dir）で知らせた上記キャッシュ
+/// フォルダを最優先で探索するので、変換済みの曲は次のプレイから
+/// 自動的にキャッシュ映像で再生される。
 ///
 /// 変換済みの判定は「現在の設定（倍率・モデル）に対応する
 /// キャッシュファイルが全素材ぶん実在するか」で行い、変換済みの
@@ -76,10 +76,14 @@ enum UpscaleTools {
                                           ofType: "py") {
             return bundled
         }
+#if DEBUG || FUEKEY169_DEV_HOOKS
         return resolve(envKey: "FUEKEY169_UPSCALE_SCRIPT", candidates: [
             NSHomeDirectory()
                 + "/fuekey169-build/fuekey169/tools/upscale/upscale_convert.py",
         ])
+#else
+        return resolve(envKey: "FUEKEY169_UPSCALE_SCRIPT", candidates: [])
+#endif
     }
 
     /// ffmpeg: 環境変数 → .app 同梱（Resources/ffmpeg、LGPL
@@ -98,11 +102,15 @@ enum UpscaleTools {
            FileManager.default.isExecutableFile(atPath: bundled) {
             return bundled
         }
-        return resolve(envKey: "FUEKEY169_FFMPEG", candidates: [
-            NSHomeDirectory() + "/fuekey169-build/realesrgan/ffmpeg-mac",
-            "/opt/homebrew/bin/ffmpeg",
-            "/usr/local/bin/ffmpeg",
-        ])
+        var candidates: [String] = []
+#if DEBUG || FUEKEY169_DEV_HOOKS
+        candidates.append(
+            NSHomeDirectory() + "/fuekey169-build/realesrgan/ffmpeg-mac")
+#endif
+        candidates += ["/opt/homebrew/bin/ffmpeg",
+                       "/usr/local/bin/ffmpeg"]
+        return resolve(envKey: "FUEKEY169_FFMPEG",
+                       candidates: candidates)
     }
 
     /// realesrgan-ncnn-vulkan: 環境変数 → .app 同梱
@@ -121,12 +129,16 @@ enum UpscaleTools {
                 return bundled
             }
         }
-        return resolve(envKey: "FUEKEY169_REALESRGAN", candidates: [
+        var candidates: [String] = []
+#if DEBUG || FUEKEY169_DEV_HOOKS
+        candidates.append(
             NSHomeDirectory()
-                + "/fuekey169-build/realesrgan/extracted/realesrgan-ncnn-vulkan",
-            "/opt/homebrew/bin/realesrgan-ncnn-vulkan",
-            "/usr/local/bin/realesrgan-ncnn-vulkan",
-        ])
+                + "/fuekey169-build/realesrgan/extracted/realesrgan-ncnn-vulkan")
+#endif
+        candidates += ["/opt/homebrew/bin/realesrgan-ncnn-vulkan",
+                       "/usr/local/bin/realesrgan-ncnn-vulkan"]
+        return resolve(envKey: "FUEKEY169_REALESRGAN",
+                       candidates: candidates)
     }
 
     /// 変換スクリプト実行用 python3: .app 同梱の
@@ -451,6 +463,7 @@ final class UpscaleStore: ObservableObject {
 
     // MARK: - 開発用フック（SSH 経由の通し確認）
 
+#if DEBUG || FUEKEY169_DEV_HOOKS
     /// 環境変数 FUEKEY169_UPSCALE_CHART があれば、その譜面の変換を
     /// 開始し、経過を FUEKEY169_UPSCALE_LOG（無ければ標準出力）へ
     /// 残す。変換済みなら即 SKIP を記録して終わる。
@@ -484,4 +497,8 @@ final class UpscaleStore: ObservableObject {
                        ok ? "DONE" : "FAILED", elapsed, count))
         }
     }
+#else
+    /// 配布ビルドでは開発用アップスケール確認は無効（何もしない）
+    static func devConvertIfRequested(store: UpscaleStore) {}
+#endif
 }
