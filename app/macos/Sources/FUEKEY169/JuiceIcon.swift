@@ -296,6 +296,7 @@ private struct LaneStripShape: Shape {
 /// 2値化できないため、実レンダラ（playview.c）の停止色その
 /// ものの段調と、絵の拡散の段調で近似する。
 struct MarginModeThumb: View {
+    @Environment(\.colorScheme) private var colorScheme
     let mode: Int
 
     var body: some View {
@@ -347,8 +348,9 @@ struct MarginModeThumb: View {
             }
             drawPicture(ctx, in: pic)
         case 3:
-            // BGA色の淡色: パレットの淡い地で近似
-            ctx.fill(Path(frame), with: .color(.juiceAccentSoft))
+            // 外観に追従: ライト=白 / ダーク=黒
+            ctx.fill(Path(frame),
+                     with: .color(colorScheme == .dark ? .black : .white))
             drawPicture(ctx, in: pic)
         default:
             // ぼかし拡散: 絵のモチーフを大きく薄く広げた段調の

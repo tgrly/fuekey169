@@ -82,6 +82,16 @@ void playlist_sort(Playlist *pl, int mode);
 int  playlist_create(PlaylistSet *set, const char *dir,
                      char *out_name, size_t out_size);
 
+/* プレイリスト名を変更する。new_name が playlist_name_valid を
+ * 満たし、既存プレイリスト名と重複せず（大文字小文字違いも重複と
+ * みなす。ただし old_name 自身との大文字小文字違いだけの改名は
+ * 許す）、old_name のファイルが存在する場合に rename(2) で改名し、
+ * set を読み直して 1 を返す。old_name == new_name は、ファイルが
+ * 存在すれば成功扱い（改名はしない）。失敗は 0 で、元のファイルは
+ * 壊さない（改名先に既存ファイルがあれば上書きしない） */
+int  playlist_rename(PlaylistSet *set, const char *dir,
+                     const char *old_name, const char *new_name);
+
 /* エントリの表示情報（title/playlevel）を譜面ヘッダから埋め直す */
 void playlist_scan_entry(PlaylistEntry *e);
 

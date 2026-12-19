@@ -152,7 +152,38 @@ void bga_image_pixel(const BgaImage *img, int x, int y,
 /* バンク                                                              */
 /* ------------------------------------------------------------------ */
 
+/* 動画を再生しない場合（play_movie=0／デコーダ不可）の黒
+ * サーフェス。surf が無いままだと余白モード側で「表示画像
+ * 無し」扱いになり、余白色や前曲のぼかしが残って黒表示に
+ * ならないため、アスペクト比だけ保った小さい黒画像を置く。
+ * src_w/src_h には実寸法（不明なら 16:9）を入れる */
+static void bga_set_black_movie(BgaImage *img, int src_w, int src_h)
+{
+    if (src_w < 1 || src_h < 1) { src_w = 16; src_h = 9; }
+    int w = 64, h = (int)(64.0 * src_h / src_w + 0.5);
+    if (h > 64) { h = 64; w = (int)(64.0 * src_w / src_h + 0.5); }
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(
+        0, w, h, 32, SDL_PIXELFORMAT_RGBA32);
+    if (!surf) return;
+    SDL_FillRect(surf, NULL,
+                 SDL_MapRGBA(surf->format, 0, 0, 0, 255));
+    img->surf = surf;
+    img->w = w;
+    img->h = h;
+    img->src_w = src_w;
+    img->src_h = src_h;
+    img->alpha_opaque = 1;
+}
+
 int bga_bank_load(BgaBank *bank, const BmsChart *chart)
+{
+    return bga_bank_load_ex(bank, chart, 1);
+}
+
+int bga_bank_load_ex(BgaBank *bank, const BmsChart *chart,
+                     int play_movie)
 {
     memset(bank, 0, sizeof(*bank));
     char path[1400];
@@ -175,6 +206,30 @@ int bga_bank_load(BgaBank *bank, const BmsChart *chart)
             fclose(fp);
             img->is_movie = 1;
             img->movie_presented_ms = -1.0;
+            if (!play_movie) {
+                /* プレイ動画 OFF（config の play_movie）:
+                 * 再生はせず黒表示で登録する。loaded にするので
+                 * 土台 BGA あり扱いが保たれ、生成映像への
+                 * 置き換えは起きない。寸法だけデコーダを開いて
+                 * 確認し、すぐ閉じる（レイアウト判定と黒矩形の
+                 * アスペクト比を再生時と揃えるため） */
+                char used[1400];
+                int up = 0, mw = 0, mh = 0;
+                Movie *probe = movie_open_bga(path, used,
+                                              sizeof used, &up);
+                if (probe) {
+                    mw = movie_width(probe);
+                    mh = movie_height(probe);
+                    movie_close(probe);
+                }
+                bga_set_black_movie(img, mw, mh);
+                SDL_Log("bga: movie disabled (play_movie=0), "
+                        "black: %s", path);
+                bank->loaded[id] = 1;
+                bank->loaded_count++;
+                bank->movie_count++;
+                continue;
+            }
             char used[1400];
             int up = 0;
             Movie *mv = movie_open_bga(path, used, sizeof used, &up);
@@ -191,8 +246,10 @@ int bga_bank_load(BgaBank *bank, const BmsChart *chart)
                         movie_fps(mv), up);
             } else {
                 SDL_Log("bga: movie decoder unavailable, black: %s", path);
+                bga_set_black_movie(img, 0, 0);
             }
             bank->loaded[id] = 1;
+            bank->loaded_count++;
             bank->movie_count++;
             continue;
         }
@@ -232,6 +289,167 @@ int bga_bank_load(BgaBank *bank, const BmsChart *chart)
         }
     }
     return 1;
+}
+
+int bga_has_loaded_base(const BgaBank *bank, const BmsChart *chart)
+{
+    if (!bank || !chart) return 0;
+    for (int i = 0; i < chart->bga_count; i++) {
+        const BmsBgaEvent *e = &chart->bga[i];
+        if (e->kind != BMS_BGA_BASE) continue;
+        if (e->bmp >= 0 && e->bmp < BMS_MAX_DEFS &&
+            bank->loaded[e->bmp])
+            return 1;
+    }
+    return 0;
+}
+
+/* 生成映像のライブ注入（bga.h の契約参照）。失敗時は
+ * bank/chart とも無変更で -1 を返す */
+int bga_inject_genbga_live(BgaBank *bank, BmsChart *chart, int w, int h)
+{
+    if (!bank || !chart) return -1;
+    if (w < 1 || h < 1 || w > BGA_MAX_DIM || h > BGA_MAX_DIM) {
+        SDL_Log("genbga: bad live size %dx%d, not injected", w, h);
+        return -1;
+    }
+    if (bga_has_loaded_base(bank, chart)) {
+        SDL_Log("genbga: loaded base BGA exists, not injected");
+        return -1;
+    }
+    /* 未使用 ID（00 は「空スロット」規約のため 1 から探す）。
+     * レイヤー/ミスイベントが参照する未定義 ID も避ける
+     * （注入画像がそのままレイヤー/ミスとして出てしまうため。
+     * 土台イベントの参照 ID は未ロード分を後段で除去するので
+     * 避けなくてよい） */
+    int id = -1;
+    for (int i = 1; i < BMS_MAX_DEFS && id < 0; i++) {
+        if (chart->bmp_defined[i] || bank->loaded[i]) continue;
+        int referenced = 0;
+        for (int e = 0; e < chart->bga_count; e++) {
+            if (chart->bga[e].kind != BMS_BGA_BASE &&
+                chart->bga[e].bmp == i) { referenced = 1; break; }
+        }
+        if (!referenced) id = i;
+    }
+    if (id < 0) {
+        SDL_Log("genbga: no free bmp id, not injected");
+        return -1;
+    }
+
+    /* 初期フレームは黒（最初の生成フレームが届くまでの土台） */
+    SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(
+        0, w, h, 32, SDL_PIXELFORMAT_RGBA32);
+    if (!surf) {
+        SDL_Log("genbga: cannot create live surface %dx%d", w, h);
+        return -1;
+    }
+    SDL_FillRect(surf, NULL,
+                 SDL_MapRGBA(surf->format, 0, 0, 0, 255));
+
+    /* イベント配列を先に 1 件分広げておく（この後の除去・挿入は
+     * 失敗しないため、失敗時に chart を無変更で返せる） */
+    BmsBgaEvent *grown = realloc(chart->bga,
+        sizeof(BmsBgaEvent) * (size_t)(chart->bga_count + 1));
+    if (!grown) {
+        SDL_FreeSurface(surf);
+        SDL_Log("genbga: out of memory, not injected");
+        return -1;
+    }
+    chart->bga = grown;
+
+    /* 既存の土台イベントのうち読み込めていないもの（#BMP 未定義・
+     * 素材未ロード）を除去する。残すと時刻 0 の注入イベントより
+     * 後のものが生成映像を未ロード画像（黒）で上書きしてしまう。
+     * レイヤー/ミスイベントはそのまま残す */
+    int kept = 0, removed = 0;
+    for (int i = 0; i < chart->bga_count; i++) {
+        BmsBgaEvent e = chart->bga[i];
+        if (e.kind == BMS_BGA_BASE &&
+            !(e.bmp >= 0 && e.bmp < BMS_MAX_DEFS &&
+              bank->loaded[e.bmp])) {
+            removed++;
+            continue;
+        }
+        chart->bga[kept++] = e;
+    }
+    chart->bga_count = kept;
+
+    /* 先頭へ土台イベントを挿入する（bga_state_at は時刻昇順前提。
+     * 先頭の時刻 0 なら昇順は保たれる） */
+    memmove(&chart->bga[1], &chart->bga[0],
+            sizeof(BmsBgaEvent) * (size_t)chart->bga_count);
+    chart->bga[0].time_ms = 0.0;
+    chart->bga[0].kind = BMS_BGA_BASE;
+    chart->bga[0].bmp = id;
+    chart->bga[0].seq = -1;   /* 既存イベントより前に現れた扱い */
+    chart->bga_count++;
+
+    BgaImage *img = &bank->images[id];
+    memset(img, 0, sizeof(*img));
+    img->surf = surf;
+    img->w = img->src_w = w;
+    img->h = img->src_h = h;
+    img->is_movie = 0;
+    img->is_live = 1;
+    img->alpha_opaque = 1;
+    bank->loaded[id] = 1;
+    bank->loaded_count++;
+    bank->total_bytes += (size_t)w * (size_t)h * 4u;
+    SDL_Log("genbga: injected live id=%d %dx%d "
+            "(removed %d unloaded base events)", id, w, h, removed);
+    return id;
+}
+
+void bga_genbga_apply_frame(BgaBank *bank, const unsigned char *rgba,
+                            int w, int h, int pitch)
+{
+    if (!bank || !rgba || w < 1 || h < 1 || pitch < w * 4) return;
+    for (int id = 0; id < BMS_MAX_DEFS; id++) {
+        BgaImage *img = &bank->images[id];
+        if (!img->is_live || !img->surf) continue;
+        if (img->w != w || img->h != h) return;   /* 寸法不一致は無視 */
+        for (int y = 0; y < h; y++) {
+            memcpy((unsigned char *)img->surf->pixels +
+                       (size_t)y * (size_t)img->surf->pitch,
+                   rgba + (size_t)y * (size_t)pitch,
+                   (size_t)w * 4u);
+        }
+        /* テクスチャは保持し、描画スレッド側で UpdateTexture
+         * させる（破棄・再作成は毎フレームの確保＋全面アップ
+         * ロードでカクつき要因だった） */
+        img->tex_dirty = 1;
+        return;
+    }
+}
+
+int bga_remove_genbga_live(BgaBank *bank, BmsChart *chart)
+{
+    if (!bank || !chart) return 0;
+    int removed = 0;
+    for (int id = 0; id < BMS_MAX_DEFS; id++) {
+        BgaImage *img = &bank->images[id];
+        if (!img->is_live) continue;
+        /* 注入土台イベント（この ID を参照する土台）を除去 */
+        int kept = 0;
+        for (int i = 0; i < chart->bga_count; i++) {
+            BmsBgaEvent e = chart->bga[i];
+            if (e.kind == BMS_BGA_BASE && e.bmp == id) continue;
+            chart->bga[kept++] = e;
+        }
+        chart->bga_count = kept;
+        if (bank->loaded[id]) {
+            bank->loaded[id] = 0;
+            if (bank->loaded_count > 0) bank->loaded_count--;
+            size_t bytes = (size_t)img->w * (size_t)img->h * 4u;
+            bank->total_bytes = bank->total_bytes >= bytes
+                ? bank->total_bytes - bytes : 0;
+        }
+        bga_image_free(img);
+        removed = 1;
+    }
+    if (removed) SDL_Log("genbga: live injection removed");
+    return removed;
 }
 
 void bga_bank_free(BgaBank *bank)
@@ -294,7 +512,28 @@ static SDL_Texture *bga_texture(SDL_Renderer *ren, BgaImage *img, int keyed)
 {
     if (!img->surf) return NULL;
     if (!keyed) {
-        if (img->tex) return img->tex;
+        if (img->tex) {
+            if (img->is_live && img->tex_dirty) {
+                SDL_UpdateTexture(img->tex, NULL, img->surf->pixels,
+                                  img->surf->pitch);
+                img->tex_dirty = 0;
+            }
+            return img->tex;
+        }
+        if (img->is_live) {
+            /* ライブ画像はストリーミングテクスチャで作り、
+             * 以後は UpdateTexture で差し替える */
+            img->tex = SDL_CreateTexture(
+                ren, SDL_PIXELFORMAT_RGBA32,
+                SDL_TEXTUREACCESS_STREAMING, img->w, img->h);
+            if (img->tex) {
+                SDL_SetTextureBlendMode(img->tex, SDL_BLENDMODE_NONE);
+                SDL_UpdateTexture(img->tex, NULL, img->surf->pixels,
+                                  img->surf->pitch);
+                img->tex_dirty = 0;
+            }
+            return img->tex;
+        }
         SDL_Surface *src = img->surf;
         SDL_Surface *opaque = NULL;
         if (!img->alpha_opaque) {

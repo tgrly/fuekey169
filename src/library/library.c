@@ -93,25 +93,25 @@ static void cache_load(void)
     if (!fp) return;
     char line[8192];
     if (!fgets(line, sizeof(line), fp) ||
-        strncmp(line, "F169LIB1", 8) != 0) {
+        strncmp(line, "F169LIB2", 8) != 0) {
         fclose(fp);
         return;
     }
     int cap = 0;
     while (fgets(line, sizeof(line), fp)) {
-        /* タブで 19 フィールドに割る */
-        char *f[19];
+        /* タブで 20 フィールドに割る */
+        char *f[20];
         int nf = 0;
         char *p = line;
-        while (nf < 19) {
+        while (nf < 20) {
             f[nf++] = p;
             char *t = strchr(p, '\t');
             if (!t) break;
             *t = '\0';
             p = t + 1;
         }
-        if (nf < 19) continue;
-        char *nl = strchr(f[18], '\n');
+        if (nf < 20) continue;
+        char *nl = strchr(f[19], '\n');
         if (nl) *nl = '\0';
         if (g_cache_count >= cap) {
             cap = cap ? cap * 2 : 256;
@@ -144,6 +144,7 @@ static void cache_load(void)
         unescape(e->chart_name);
         snprintf(e->thumb_path, sizeof(e->thumb_path), "%s", f[18]);
         unescape(e->thumb_path);
+        e->has_base_bga = atoi(f[19]);
         g_cache_count++;
     }
     fclose(fp);
@@ -178,7 +179,7 @@ static void cache_save(const Library *lib)
     snprintf(tmp, sizeof(tmp), "%s.tmp", g_cache_file);
     FILE *fp = fopen(tmp, "w");
     if (!fp) return;
-    fprintf(fp, "F169LIB1\n");
+    fprintf(fp, "F169LIB2\n");
     for (int i = 0; i < lib->count; i++) {
         const SongEntry *e = &lib->entries[i];
         esc_into(fp, e->path);
@@ -197,7 +198,7 @@ static void cache_save(const Library *lib)
         esc_into(fp, e->chart_name);
         fputc('\t', fp);
         esc_into(fp, e->thumb_path);
-        fputc('\n', fp);
+        fprintf(fp, "\t%d\n", e->has_base_bga);
     }
     fclose(fp);
     rename(tmp, g_cache_file);
@@ -425,6 +426,7 @@ static void scan_walk(Library *lib, const char *root, const char *dir,
             e.duration_ms = hit->duration_ms;
             snprintf(e.thumb_path, sizeof(e.thumb_path), "%s",
                      hit->thumb_path);
+            e.has_base_bga = hit->has_base_bga;
             e.from_cache = 1;
         } else {
             scan_chart_header(full, &e);
@@ -569,6 +571,19 @@ int library_enrich(Library *lib)
         if (!c) { e->parsed = 0; continue; }
         e->parsed = 1;
         enrich_thumb(e, c);
+        /* 土台 BGA の有無（選曲 ZIDOEIZO チップ用）。判定条件は
+         * ブリッジ側 chart_has_base_bga_loaded と同一: 土台
+         * イベントが実在ファイルを参照しているか（動画含む） */
+        e->has_base_bga = 0;
+        for (int k = 0; k < c->bga_count; k++) {
+            if (c->bga[k].kind != BMS_BGA_BASE) continue;
+            const char *name = c->bmp_name[c->bga[k].bmp];
+            if (!name || !name[0]) continue;
+            char path[LIB_PATH_LEN];
+            snprintf(path, sizeof(path), "%s/%s", c->dir, name);
+            struct stat st;
+            if (stat(path, &st) == 0) { e->has_base_bga = 1; break; }
+        }
         e->difficulty = c->difficulty;
         snprintf(e->chart_name, sizeof(e->chart_name), "%s", c->chart_name);
         e->key_mode = c->key_mode;

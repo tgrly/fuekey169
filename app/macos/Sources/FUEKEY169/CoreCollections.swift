@@ -105,6 +105,14 @@ enum CoreCollections {
         fuekey169_playlist_delete(name) != 0
     }
 
+    /// プレイリスト名を変更する。重複・不正名（空・パス区切り等）は
+    /// C 側が弾いて false を返す
+    @discardableResult
+    static func renamePlaylist(_ oldName: String,
+                               _ newName: String) -> Bool {
+        fuekey169_playlist_rename(oldName, newName) != 0
+    }
+
     // MARK: キャッシュ（重いのでバックグラウンドから呼ぶこと）
 
     static func cachedThumbnail(chartPath: String) -> String? {

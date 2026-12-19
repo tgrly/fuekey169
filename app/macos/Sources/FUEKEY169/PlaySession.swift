@@ -107,6 +107,15 @@ final class PlaySession: ObservableObject {
     /// 完了時点で破棄して .cancelled へ落とす）
     private var loadCancelRequested = false
     private var lastLoggedStage = ""
+    /// 生成映像（zidoeizo）のリアルタイム描画をこのセッション
+    /// で有効化したか（prepareGenBga で立て、終了・中断・
+    /// 破棄・ロード失敗／キャンセルで stop＋解除するための印。
+    /// 有効化していないセッションの後始末で他のセッションの
+    /// 描画を止めないよう自前で持つ）
+    private var genBgaLiveEnabled = false
+    /// 開始した生成映像描画の世代（後始末で次曲の描画を
+    /// 止めないための照合用。未開始は nil）
+    private var genBgaGeneration: Int?
     private var keyMonitors: [Any] = []
     /// 演奏中の AppKit keyWindow 変化の監視（キー配信の切り分け用。
     /// 変化したときだけ play.log へ残す）
@@ -123,6 +132,7 @@ final class PlaySession: ObservableObject {
     }
 
     deinit {
+        stopGenBgaLive()
         stopTimer()
         stopKeyWatch()
         stopKeyForwarding()
@@ -196,12 +206,14 @@ final class PlaySession: ObservableObject {
         // シェル進捗モードを指定してから begin する（ウィンドウは
         // 隠して生成され、ロード画面は描かれない）
         fuekey169_game_set_load_shell_ui(handle, 1)
+        prepareGenBga()
         var err = [CChar](repeating: 0, count: 512)
         let ok = song.id.withCString { path in
             fuekey169_game_begin_load(handle, path, autoplay ? 1 : 0,
                                       &err, Int32(err.count))
         }
         guard ok != 0 else {
+            stopGenBgaLive()
             destroyGame()   // C ハンドルを残さない
             updatePhase(.failed(String(cString: err)))
             return
@@ -229,6 +241,47 @@ final class PlaySession: ObservableObject {
                 self?.loadCompleted(ok: fok != 0, message: msg)
             }
         }
+    }
+
+    /// 生成映像（zidoeizo）のリアルタイム描画の準備。
+    /// begin_load の直前に呼ぶ。設定 ON かつ土台 BGA が無い
+    /// 譜面では C 側のライブ描画受け口を有効化し、実際の
+    /// 描画は beginPlay で GenBgaLiveController を開始して
+    /// フレームを push する。設定 OFF・土台 BGA 有りの場合も
+    /// 必ず解除を渡し、前回プレイの有効化を持ち越さない
+    private func prepareGenBga() {
+        // 走査時に判定済みの hasBaseBga を使う（メインスレッド
+        // での譜面再パースを避け、ZIDOEIZO チップ表示とも
+        // 判定を一致させる）
+        let noBaseBga = !song.hasBaseBga
+        let size = Int32(GenBgaLiveController.renderSize)
+        if AppSettings.genBga, noBaseBga {
+            fuekey169_game_set_genbga_live(1, size, size)
+            genBgaLiveEnabled = true
+            fuekey169_shell_log("genbga live: enabled")
+        } else {
+            fuekey169_game_set_genbga_live(0, size, size)
+            genBgaLiveEnabled = false
+        }
+    }
+
+    /// 生成映像の描画停止＋C 側の解除（有効化した本人だけが
+    /// 行う。終了・中断・破棄・ロード失敗／キャンセルの
+    /// どこから呼ばれてもよく、複数回呼ばれても安全）
+    private func stopGenBgaLive() {
+        guard genBgaLiveEnabled else { return }
+        genBgaLiveEnabled = false
+        // 描画を開始済みなら世代照合付きで止める。既に次曲の
+        // 描画が始まっていたら、C 側の解除も含めて触らない
+        // （旧セッションの deinit が次曲を止めるのを防ぐ）。
+        // 未開始（ロード失敗等）の解除は従来どおり行う
+        if let gen = genBgaGeneration {
+            genBgaGeneration = nil
+            guard GenBgaLiveController.shared.stopIfCurrent(gen)
+            else { return }
+        }
+        let size = Int32(GenBgaLiveController.renderSize)
+        fuekey169_game_set_genbga_live(0, size, size)
     }
 
     /// ロード進捗のポーリング（100ms）。C 側の記録を @Published
@@ -274,12 +327,14 @@ final class PlaySession: ObservableObject {
         loadTimer = nil
         if loadCancelRequested {
             loadCancelRequested = false
+            stopGenBgaLive()
             destroyGame()
             fuekey169_shell_log("loadprog: cancelled by user")
             updatePhase(.cancelled)
             return
         }
         guard ok else {
+            stopGenBgaLive()
             destroyGame()
             updatePhase(.failed(message.isEmpty
                 ? L("読み込みに失敗しました") : message))
@@ -325,6 +380,13 @@ final class PlaySession: ObservableObject {
         }
         NSApp.activate(ignoringOtherApps: true)
         updatePhase(.playing)
+        // 生成映像のリアルタイム描画を開始する（有効化済みの
+        // 譜面のみ。セッション生成は専用キュー側で行われ、
+        // 失敗してもプレイは従来表示で続行する）
+        if genBgaLiveEnabled {
+            genBgaGeneration = GenBgaLiveController.shared
+                .start(chartPath: song.id)
+        }
         completeHandover()
         logKeyRoute("play-present")
         startKeyForwarding()
@@ -547,6 +609,7 @@ final class PlaySession: ObservableObject {
             var r = FuekeyPlayResult()
             fuekey169_game_result(handle, &r)
             result = PlayResultData(r)
+            stopGenBgaLive()
             destroyGame()
             restoreShellWindow()
             updatePhase(.finished)
@@ -557,6 +620,7 @@ final class PlaySession: ObservableObject {
             var r = FuekeyPlayResult()
             fuekey169_game_result(handle, &r)
             result = PlayResultData(r)
+            stopGenBgaLive()
             destroyGame()
             restoreShellWindow()
             updatePhase(.aborted)
@@ -589,14 +653,41 @@ final class PlayLoadCoordinator: ObservableObject {
     /// ロード失敗のメッセージ（選曲画面の下部帯に表示する）
     @Published private(set) var error: String?
     @Published private(set) var session: PlaySession?
+    /// プリロード完了待ちで開始保留中か（isLoading は立てて
+    /// あるがセッションはまだ無い状態。この間も Esc は
+    /// キャンセルとして扱い、アプリ終了にしない）
+    private var pendingStart = false
 
     /// ロード完了（.ready）の通知。RootView が画面遷移に使う
     var onReady: (() -> Void)?
+    /// ロード失敗／キャンセルの通知。RootView がプレイリスト
+    /// 連続再生キューを破棄するために使う（エラー表示自体は
+    /// error 経由で選曲画面の下部帯が担う）
+    var onLoadAborted: (() -> Void)?
+
+    /// プリロード完了待ちの開始保留を宣言する。待ちの間も
+    /// isLoading を立て、選曲画面の二重決定ガード・プレビュー
+    /// 保持・Esc キャンセルが通常ロードと同じく効くようにする
+    func markPending(song: SongItem, groupID: String?) {
+        guard !isLoading else { return }
+        error = nil
+        songTitle = song.title
+        loadingGroupID = groupID
+        stage = "読み込み中"
+        fraction = 0
+        done = 0
+        total = 0
+        pendingStart = true
+        isLoading = true
+    }
 
     /// ロード開始。進行中のロードがある間は開始しない
-    /// （二重決定の防止は LibraryView 側のガードと二重化）
+    /// （二重決定の防止は LibraryView 側のガードと二重化）。
+    /// markPending 済みの保留開始はそのまま引き継ぐ
     func begin(song: SongItem, autoplay: Bool, groupID: String?) {
-        guard !isLoading, session?.phase != .loading else { return }
+        guard session?.phase != .loading,
+              !isLoading || pendingStart else { return }
+        pendingStart = false
         error = nil
         songTitle = song.title
         loadingGroupID = groupID
@@ -637,17 +728,29 @@ final class PlayLoadCoordinator: ObservableObject {
             loadingGroupID = nil
             error = msg
             session = nil
+            onLoadAborted?()
         case .cancelled:
             isLoading = false
             loadingGroupID = nil
             session = nil
+            onLoadAborted?()
         default:
             break
         }
     }
 
-    /// ロードのキャンセル（Esc）。完了時点で破棄される
+    /// ロードのキャンセル（Esc）。開始保留中なら保留自体を
+    /// 取り消して onLoadAborted で通知する（RootView 側が
+    /// 開始要求トークンを無効化し、プリロード完了後に
+    /// 遅れて開始しないようにする）
     func cancel() {
+        if pendingStart {
+            pendingStart = false
+            isLoading = false
+            loadingGroupID = nil
+            onLoadAborted?()
+            return
+        }
         session?.cancelLoading()
     }
 
@@ -660,8 +763,96 @@ final class PlayLoadCoordinator: ObservableObject {
     /// 一区切りした時点で RootView から呼ぶ）
     func clearSession() {
         session = nil
+        pendingStart = false
         // ロード中にクリアされても次回開始できるよう状態を戻す
         isLoading = false
         loadingGroupID = nil
+    }
+}
+
+/// プレイリスト連続再生の次曲プリロード実行役。
+/// fuekey169_preload_chart は演奏中にバックグラウンドから呼ぶ
+/// 前提で C 側が安全化済みだが、次曲の bank_load と同時に走る
+/// と QOA キャッシュ書き込みが競合し得るため、直列キューで
+/// 順序を担保し、次曲ロード開始前に完了を待てるようにする
+/// （waitForCompletion）。プリロードの完了を待ってから次曲
+/// ロードを始める必要は本来なく、間に合わなければ通常ロードに
+/// 合流するだけだが、競合回避のため完了待ちを挟む。現曲の
+/// 演奏時間ぶん先行するため、通常は待ち時間ゼロになる。
+final class PlaylistPreloader: ObservableObject {
+    private let queue = DispatchQueue(
+        label: "fuekey169.playlist-preload", qos: .utility)
+    private let lock = NSLock()
+    /// キュー破棄のたびに進む世代。未開始のプリロードは世代が
+    /// 変わっていたら実行しない（無駄な温めを避ける）
+    private var generation = 0
+    /// 直近に予約した譜面パス（同じ曲への二重実行防止）
+    private var scheduledPath: String?
+    /// 予約済みで未完了のプリロード数（wait の要否判定用）
+    private var pendingCount = 0
+
+    /// 連続再生キューの破棄・差し替え時に呼ぶ。実行中の
+    /// プリロード自体は止められない（キャッシュが温まるだけ）
+    /// が、未開始分は捨てられ、次回の同じ曲の予約も抑止
+    /// されない
+    func invalidate() {
+        lock.lock()
+        generation += 1
+        scheduledPath = nil
+        lock.unlock()
+        // 実行中のプリロードもファイル単位で早期中断させる
+        // （別曲ロードが低優先度ジョブの完了を待たないため）
+        fuekey169_preload_cancel()
+    }
+
+    /// 次曲のプリロードを1回だけ予約する（utility QoS の
+    /// 直列バックグラウンドキューで実行）
+    func preload(path: String) {
+        lock.lock()
+        if scheduledPath == path {
+            lock.unlock()
+            return
+        }
+        scheduledPath = path
+        pendingCount += 1
+        let gen = generation
+        lock.unlock()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let current = self.generation == gen
+            self.lock.unlock()
+            if current {
+                let ms = path.withCString {
+                    fuekey169_preload_chart($0)
+                }
+                DispatchQueue.main.async {
+                    fuekey169_shell_log(
+                        "playlist preload: \(ms)ms \(path)")
+                }
+            }
+            self.lock.lock()
+            self.pendingCount -= 1
+            self.lock.unlock()
+        }
+    }
+
+    /// 進行中プリロードの完了後に completion をメインスレッドで
+    /// 呼ぶ。プリロードが無ければその場で同期的に呼ぶ（通常の
+    /// ロード開始を1ターンも遅らせないため。選曲画面の
+    /// プレビュー保持はロード開始の即時性に依存する）
+    func waitForCompletion(_ completion: @escaping () -> Void) {
+        lock.lock()
+        let busy = pendingCount > 0
+        lock.unlock()
+        guard busy else {
+            completion()
+            return
+        }
+        // 直列キューなので、このバリアは予約済みプリロードの
+        // 完了後に必ず実行される
+        queue.async {
+            DispatchQueue.main.async(execute: completion)
+        }
     }
 }

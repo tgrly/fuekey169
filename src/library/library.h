@@ -61,6 +61,11 @@ typedef struct {
      * 候補のフルパス（無ければ空）。表示側が同じ選定のために
      * 再パースする二重コストを避けるための共有フィールド */
     char thumb_path[LIB_PATH_LEN];
+    /* 土台 BGA イベントが実在ファイルを参照しているか
+     * （library_enrich がパース結果から計算。parsed が立った
+     * ものだけ有効。選曲画面の ZIDOEIZO チップ判定用で、
+     * ブリッジ側 chart_has_base_bga_loaded と同じ条件） */
+    int  has_base_bga;
     /* ディスクキャッシュ照合用（library_scan が stat で埋める） */
     long long file_mtime;
     long long file_size;

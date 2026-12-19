@@ -103,6 +103,17 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+### ZIDOEIZO（生成映像）
+- 用途: 土台 BGA が無い譜面への生成映像のリアルタイム描画
+  （`Contents/Resources/zidoeizo/`。JS 本体は無改変で同梱し、
+  JavaScriptCore 上で実行する）
+- 著作権: Copyright (C) 2026 tigerlily (tgrly)。
+  Powered by GOT TO BE REAL, ZIDOEIZO
+- ライセンス: 本体と同じ GPL-3.0（リポジトリ `tools/zidoeizo/`）
+- 生成映像用フォント32書体はリポジトリに含まれず、ビルド時に
+  `assets/fonts/gb/` から配置して同梱する（手順は
+  `BUILDING.md`）
+
 ## フォント / アイコン
 
 ### Material Symbols Outlined（サブセット）

@@ -47,8 +47,40 @@ extension AppSettings {
         fuekey169_config_set_auto_open_library(on ? 1 : 0)
     }
 
+    /// BGA 無し譜面への生成映像（zidoeizo）の表示（既定 ON。
+    /// ON のとき土台 BGA が無い譜面は、プレイ中にリアルタイム
+    /// 描画した映像を疑似土台 BGA として表示する。描画は
+    /// GenBgaLiveController、失敗時は従来表示にフォールバック）
+    static var genBga: Bool {
+        fuekey169_config_gen_bga() != 0
+    }
+
+    static func setGenBga(_ on: Bool) {
+        fuekey169_config_gen_bga_set(on ? 1 : 0)
+    }
+
+    /// プレイ動画（BGA 動画再生、既定 ON）。OFF では動画 BGA
+    /// を再生せず黒表示になる。静止画 BGA と生成映像は別設定
+    static var playMovie: Bool {
+        fuekey169_config_play_movie() != 0
+    }
+
+    static func setPlayMovie(_ on: Bool) {
+        fuekey169_config_set_play_movie(on ? 1 : 0)
+    }
+
+    /// FAST/SLOW ジャッジ表示（既定 ON）。OFF では判定
+    /// ポップアップ脇の FAST / SLOW を出さない
+    static var showFastSlow: Bool {
+        fuekey169_config_show_fast_slow() != 0
+    }
+
+    static func setShowFastSlow(_ on: Bool) {
+        fuekey169_config_set_show_fast_slow(on ? 1 : 0)
+    }
+
     /// BGA 余白モード（0=従来 / 1=オレンジ / 2=柑橘グラデ /
-    /// 3=BGA色の淡色 / 4=ぼかし拡散）
+    /// 3=外観追従（ライト白/ダーク黒） / 4=ぼかし拡散）
     static var bgaMarginMode: Int {
         Int(fuekey169_config_bga_margin_mode())
     }

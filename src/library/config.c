@@ -190,7 +190,7 @@ void config_defaults(Config *cfg)
     cfg->display_time_ms = HS_DISPLAY_MS_DEFAULT;
     cfg->offset_ms = 0;
     cfg->master_volume = 100;
-    cfg->show_fast_slow = 0;
+    cfg->show_fast_slow = 1;   /* FAST/SLOW は既定 ON（2026-12-19） */
     cfg->random_mode = 0;
     cfg->language = LANG_JP;
     cfg->tile_columns = 3;
@@ -204,6 +204,8 @@ void config_defaults(Config *cfg)
     cfg->scratch_pos_5 = 0;
     cfg->scratch_pos_7 = 0;
     cfg->auto_open_library = 0;
+    cfg->play_movie = 1;   /* プレイ動画は既定 ON（2026-12-19） */
+    cfg->gen_bga = 1;   /* 生成映像は既定 ON（2026-12-19） */
     cfg->library_path[0] = '\0';
     config_key_defaults(cfg);
 }
@@ -216,6 +218,7 @@ int config_load(Config *cfg, const char *path)
 
     int seen_display_ms = 0;   /* display_time_ms キーがあったか */
     int seen_language_set = 0; /* 言語の移行印があったか */
+    int seen_fast_slow_set = 0; /* FAST/SLOW の移行印があったか */
     char line[1280];
     while (fgets(line, sizeof(line), fp)) {
         char *eq = strchr(line, '=');
@@ -242,6 +245,8 @@ int config_load(Config *cfg, const char *path)
             cfg->master_volume = clamp_volume(atoi(val));
         } else if (strcmp(key, "show_fast_slow") == 0) {
             cfg->show_fast_slow = atoi(val) ? 1 : 0;
+        } else if (strcmp(key, "show_fast_slow_set") == 0) {
+            seen_fast_slow_set = atoi(val) ? 1 : 0;
         } else if (strcmp(key, "random_mode") == 0) {
             cfg->random_mode = atoi(val) ? 1 : 0;
         } else if (strcmp(key, "language") == 0) {
@@ -273,6 +278,12 @@ int config_load(Config *cfg, const char *path)
             cfg->scratch_pos_7 = clamp_scratch_pos(atoi(val));
         } else if (strcmp(key, "auto_open_library") == 0) {
             cfg->auto_open_library = atoi(val) ? 1 : 0;
+        } else if (strcmp(key, "play_movie") == 0) {
+            cfg->play_movie = atoi(val) ? 1 : 0;
+        } else if (strcmp(key, "gen_bga") == 0) {
+            /* 旧キー genbga（廃止済み）は未知キーとして無視され、
+             * ここには来ない */
+            cfg->gen_bga = atoi(val) ? 1 : 0;
         } else if (strcmp(key, "library_path") == 0) {
             snprintf(cfg->library_path, sizeof(cfg->library_path),
                      "%s", val);
@@ -305,6 +316,13 @@ int config_load(Config *cfg, const char *path)
      * 以後は利用者が選んだ値（英語=0 を含む）がそのまま残る */
     if (!seen_language_set)
         cfg->language = LANG_JP;
+    /* FAST/SLOW の移行（2026-12-19）: 設定画面へ出す前は描画側が
+     * 常時表示で show_fast_slow は未使用だった（旧ビルドは既定の
+     * 0 を無条件に書き出していた）。移行印が無いファイルの値は
+     * 利用者が選んだものではあり得ないため、現行挙動どおり
+     * ON に倒す。移行印は次回の保存で書き出される */
+    if (!seen_fast_slow_set)
+        cfg->show_fast_slow = 1;
     return 1;
 }
 
@@ -319,7 +337,8 @@ int config_save(const Config *cfg, const char *path)
             clamp_display_ms(cfg->display_time_ms));
     fprintf(fp, "offset_ms=%d\n", cfg->offset_ms);
     fprintf(fp, "master_volume=%d\n", cfg->master_volume);
-    fprintf(fp, "show_fast_slow=%d\n", cfg->show_fast_slow);
+    fprintf(fp, "show_fast_slow=%d\n", cfg->show_fast_slow ? 1 : 0);
+    fprintf(fp, "show_fast_slow_set=1\n");   /* FAST/SLOW の移行印 */
     fprintf(fp, "random_mode=%d\n", cfg->random_mode);
     fprintf(fp, "language=%d\n", clamp_language(cfg->language));
     fprintf(fp, "language_set=1\n");   /* 言語の移行印（config_load 参照） */
@@ -336,6 +355,8 @@ int config_save(const Config *cfg, const char *path)
     fprintf(fp, "scratch_pos_7=%d\n",
             clamp_scratch_pos(cfg->scratch_pos_7));
     fprintf(fp, "auto_open_library=%d\n", cfg->auto_open_library);
+    fprintf(fp, "play_movie=%d\n", cfg->play_movie ? 1 : 0);
+    fprintf(fp, "gen_bga=%d\n", cfg->gen_bga ? 1 : 0);
     if (cfg->library_path[0])
         fprintf(fp, "library_path=%s\n", cfg->library_path);
     for (int m = 0; m < CONFIG_KEY_MODE_COUNT; m++)

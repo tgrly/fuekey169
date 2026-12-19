@@ -57,6 +57,9 @@ typedef struct {
     int from_bmp;           /* BMP 形式か（黒透過の対象判定） */
     int alpha_opaque;       /* 全ピクセルの α が 255 か */
     int is_movie;           /* 動画定義 */
+    int is_live;            /* 生成映像のライブ注入画像（静止画扱い。
+                               surf は bga_genbga_apply_frame で
+                               外部生成フレームに差し替わる） */
     /* 静止画のアップスケール済みキャッシュ使用（動画でないときのみ。
      * キャッシュの PNG を読んだ場合は upscaled=1 で、実際に読んだ
      * ファイルが upscaled_path に入る。原素材のときは両方とも 0/NULL） */
@@ -74,13 +77,15 @@ typedef struct {
                                PNG では tex と共有する場合がある） */
     int tex_key_ready;
     int tex_key_shared;     /* tex_key が tex と同一ポインタか */
+    int tex_dirty;          /* is_live: surf 更新済みでテクスチャへの
+                               転送待ち（描画スレッドで UpdateTexture） */
 } BgaImage;
 
 typedef struct {
     BgaImage      images[BMS_MAX_DEFS];
     unsigned char loaded[BMS_MAX_DEFS];
     size_t        total_bytes;   /* デコード済み RGBA バイト数の合計 */
-    int           loaded_count;  /* 静止画としてデコードできた数 */
+    int           loaded_count;  /* loaded[] が立った数（動画・生成映像含む） */
     int           movie_count;   /* 動画として検出・登録した数 */
 } BgaBank;
 
@@ -90,7 +95,61 @@ typedef struct {
  * 描画時に遅延）。個別の失敗は読み飛ばしてログに出し、常時成功
  * (1) を返す */
 int  bga_bank_load(BgaBank *bank, const BmsChart *chart);
+/* play_movie=0（config の play_movie OFF）では動画定義の
+ * デコーダを開かず、loaded のまま黒表示にする（静止画 BGA と
+ * 生成映像は影響しない。土台が動画の譜面は「土台 BGA あり」
+ * のままなので生成映像へは置き換わらない）。それ以外は
+ * bga_bank_load と同じ */
+int  bga_bank_load_ex(BgaBank *bank, const BmsChart *chart,
+                      int play_movie);
 void bga_bank_free(BgaBank *bank);
+
+/* 読み込めた土台 BGA イベントが1つでもあるか（bank 走査。
+ * playview_square_bga_layout の走査と同じく、土台イベントの
+ * 参照先が loaded かだけを見る。デコーダを開けなかった動画も
+ * bga_bank_load が loaded にするため「ある」扱いになる） */
+int  bga_has_loaded_base(const BgaBank *bank, const BmsChart *chart);
+
+/* 生成映像をリアルタイム描画の「疑似・土台 BGA」として注入
+ * する（2026-12-19、config の gen_bga。事前生成 mp4 方式から
+ * 変更）。bga_bank_load の直後に呼ぶ前提で、条件を満たせば
+ * 未使用 ID（!bmp_defined && !loaded、1 以上）へ w×h の黒
+ * サーフェス（is_live=1、is_movie=0）を作って登録し、
+ * chart->bga の先頭へ {time_ms=0, kind=BMS_BGA_BASE, bmp=id}
+ * を挿入する。フレームは bga_genbga_apply_frame で差し替える。
+ * あわせて既存の土台イベントのうち bank->loaded でないもの
+ * （#BMP 未定義・素材未ロード）は chart->bga から除去する。
+ * 時刻 0 の注入イベントより後の未ロード土台イベントが生成
+ * 映像を黒で上書きするのを防ぐため（YU-RA-GI のように
+ * #BMP 定義が無いのに土台イベントだけ多数ある譜面）。
+ * レイヤー/ミスイベントは触らない。
+ * 注入しない条件: w/h が不正（0 以下・BGA_MAX_DIM 超）／
+ * 読み込めた土台 BGA がある／未使用 ID が無い／確保失敗。
+ * 注入しない場合は bank/chart とも無変更。戻り値は注入した
+ * ID、注入しなければ -1。判定・スコア・リワインドには影響
+ * しない。9/10/14keys でも注入してよい（16:9 枠に 1:1 が
+ * レターボックス表示される） */
+int  bga_inject_genbga_live(BgaBank *bank, BmsChart *chart,
+                            int w, int h);
+
+/* ライブ注入画像（is_live）へ外部生成フレーム（RGBA32、
+ * 1 行 pitch バイト）をコピーし、tex_dirty を立てる。
+ * テクスチャは破棄・再作成せず、次回描画時に描画スレッドで
+ * SDL_UpdateTexture する（毎フレームの再確保がカクつき要因
+ * だったため。2026-12-19）。
+ * rgba が NULL、pitch < w*4、注入画像と寸法が一致しない、
+ * ライブ画像が無い場合は何もしない。surf/tex を触るため
+ * 描画スレッド（メインスレッド）からのみ呼ぶこと */
+void bga_genbga_apply_frame(BgaBank *bank, const unsigned char *rgba,
+                            int w, int h, int pitch);
+
+/* ライブ注入を取り消す（生成・描画の失敗時のフォールバック）。
+ * 注入画像と注入土台イベントを除去し、従来表示（土台BGA
+ * 無し）へ戻す。注入時に除去した未ロード土台イベントは
+ * 復元しない（未ロード画像は黒表示になるだけのため）。
+ * surf/tex を触るため描画スレッド（メインスレッド）からのみ
+ * 呼ぶこと。除去したら 1、注入が無ければ 0 */
+int  bga_remove_genbga_live(BgaBank *bank, BmsChart *chart);
 
 /* ファイル1枚をデコードする（縮小ルールはバンクと共通、上限管理は
  * 含まない）。成功で 1。生成したサーフェスは bga_image_free で解放 */

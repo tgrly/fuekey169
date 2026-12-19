@@ -28,6 +28,11 @@ struct JuiceHover: ViewModifier {
     var scales: Bool = false
 
     @State private var hovering = false
+    /// NSCursor.push 済みか。push/pop が常に対になるよう、
+    /// 自分が push した分だけを pop する（onHover(false) が
+    /// 先に来たり、消失と解除が重なったりしても他者の
+    /// カーソルを pop しない）
+    @State private var cursorPushed = false
 
     func body(content: Content) -> some View {
         content
@@ -41,14 +46,19 @@ struct JuiceHover: ViewModifier {
             .onHover { inside in
                 hovering = inside
                 if inside {
-                    NSCursor.pointingHand.push()
-                } else {
+                    if !cursorPushed {
+                        cursorPushed = true
+                        NSCursor.pointingHand.push()
+                    }
+                } else if cursorPushed {
+                    cursorPushed = false
                     NSCursor.pop()
                 }
             }
             .onDisappear {
-                if hovering {
-                    hovering = false
+                hovering = false
+                if cursorPushed {
+                    cursorPushed = false
                     NSCursor.pop()
                 }
             }
@@ -78,6 +88,11 @@ struct JuiceHoverTile: ViewModifier {
     var onHoverChange: ((Bool) -> Void)? = nil
 
     @State private var hovering = false
+    /// NSCursor.push 済みか。push/pop が常に対になるよう、
+    /// 自分が push した分だけを pop する（onHover(false) が
+    /// 先に来たり、消失と解除が重なったりしても他者の
+    /// カーソルを pop しない）
+    @State private var cursorPushed = false
 
     func body(content: Content) -> some View {
         content
@@ -88,8 +103,12 @@ struct JuiceHoverTile: ViewModifier {
                 }
                 onHoverChange?(inside)
                 if inside {
-                    NSCursor.pointingHand.push()
-                } else {
+                    if !cursorPushed {
+                        cursorPushed = true
+                        NSCursor.pointingHand.push()
+                    }
+                } else if cursorPushed {
+                    cursorPushed = false
                     NSCursor.pop()
                 }
             }
@@ -97,6 +116,9 @@ struct JuiceHoverTile: ViewModifier {
                 if hovering {
                     hovering = false
                     onHoverChange?(false)
+                }
+                if cursorPushed {
+                    cursorPushed = false
                     NSCursor.pop()
                 }
             }
@@ -129,6 +151,11 @@ extension View {
 /// 行そのものがクリック対象の画面（お気に入り等）向け。
 struct JuiceHoverRow: ViewModifier {
     @State private var hovering = false
+    /// NSCursor.push 済みか。push/pop が常に対になるよう、
+    /// 自分が push した分だけを pop する（onHover(false) が
+    /// 先に来たり、消失と解除が重なったりしても他者の
+    /// カーソルを pop しない）
+    @State private var cursorPushed = false
 
     func body(content: Content) -> some View {
         content
@@ -137,14 +164,19 @@ struct JuiceHoverRow: ViewModifier {
             .onHover { inside in
                 hovering = inside
                 if inside {
-                    NSCursor.pointingHand.push()
-                } else {
+                    if !cursorPushed {
+                        cursorPushed = true
+                        NSCursor.pointingHand.push()
+                    }
+                } else if cursorPushed {
+                    cursorPushed = false
                     NSCursor.pop()
                 }
             }
             .onDisappear {
-                if hovering {
-                    hovering = false
+                hovering = false
+                if cursorPushed {
+                    cursorPushed = false
                     NSCursor.pop()
                 }
             }

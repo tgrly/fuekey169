@@ -56,6 +56,11 @@ int  playview_dark_mode(const PlayView *pv);
 void playview_set_judge_y_offset(PlayView *pv, int offset_px);
 int  playview_judge_y_offset(const PlayView *pv);
 
+/* FAST/SLOW 表示（config の show_fast_slow と同じ 0/1、既定 1）。
+ * OFF では判定ポップアップ脇の FAST / SLOW を描かない */
+void playview_set_show_fast_slow(PlayView *pv, int on);
+int  playview_show_fast_slow(const PlayView *pv);
+
 /* トースト（操作フィードバック）: 文字列を譜面位置 now_ms から
  * 1.2 秒間、画面上端中央に表示する（HS変更・オートプレイ切替用） */
 void playview_toast(PlayView *pv, const char *text, double now_ms);

@@ -20,6 +20,10 @@ struct SongItem: Identifiable {
     /// 走査ルートからの相対フォルダパス（'/' 区切り、ルート直下は ""）。
     /// グループ（LibGroup）の rel と同じキーで、階層表示の照合に使う
     let folder: String
+    /// 土台 BGA が実在ファイルを参照しているか。false の譜面は
+    /// 生成映像（ZIDOEIZO）が発動する（設定 ON 時）。パース
+    /// 失敗時は true 扱い（チップを出さない安全側）
+    var hasBaseBga: Bool = true
 
     var durationText: String {
         let sec = Int(durationMs / 1000.0 + 0.5)
@@ -72,7 +76,8 @@ enum CoreLibrary {
                 totalNotes: Int(s.total_notes),
                 durationMs: s.duration_ms,
                 thumbnailPath: s.thumbnail_path.map { String(cString: $0) },
-                folder: s.folder.map { String(cString: $0) } ?? ""
+                folder: s.folder.map { String(cString: $0) } ?? "",
+                hasBaseBga: s.parsed == 0 || s.has_base_bga != 0
             ))
         }
         // サムネイルはディスクキャッシュ（480x270 PNG）に寄せる。
@@ -101,7 +106,7 @@ enum CoreLibrary {
                 bpm: item.bpm,
                 keyMode: item.keyMode, totalNotes: item.totalNotes,
                 durationMs: item.durationMs, thumbnailPath: resolved,
-                folder: item.folder)
+                folder: item.folder, hasBaseBga: item.hasBaseBga)
         }
     }
 

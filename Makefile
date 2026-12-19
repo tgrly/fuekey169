@@ -49,7 +49,8 @@ test: $(BUILD)/core_test $(BUILD)/library_test $(BUILD)/sound_test \
 	$(BUILD)/bga_image_upscale_test \
 	$(BUILD)/library_group_test $(BUILD)/slice_test \
 	$(BUILD)/keyflow_test $(BUILD)/letterbox_test \
-	$(BUILD)/pathutil_test $(BUILD)/i18n_test
+	$(BUILD)/pathutil_test $(BUILD)/i18n_test \
+	$(BUILD)/genbga_test
 
 $(BUILD)/i18n_test: $(LIB) src/library/*.h tests/i18n_test.c
 	mkdir -p $(BUILD)
@@ -72,6 +73,25 @@ $(BUILD)/letterbox_test: $(GAMELIB) src/core/*.h src/render/*.h \
 		-Isrc/core/third_party \
 		$(SDL_CFLAGS) -DHAVE_STB_VORBIS -DHAVE_STB_TRUETYPE -DHAVE_STB_IMAGE -o $@ \
 		tests/letterbox_test.c $(GAMELIB) $(AVF_OBJ) \
+		$(SDL_LIBS) $(AVF_LIBS) -lm -lpthread
+
+# 生成映像（gen_bga）: ブリッジ実物（core_bridge.c）もリンクして
+# fuekey169_chart_genbga_json 等の API ごと検証する
+$(BUILD)/genbga_test: $(GAMELIB) src/core/*.h src/render/*.h \
+		src/platform/*.h src/library/*.h \
+		app/macos/Sources/CFuekeyCore/core_bridge.c \
+		app/macos/Sources/CFuekeyCore/include/core_bridge.h \
+		tests/genbga_test.c
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Isrc/core -Isrc/render -Isrc/platform -Isrc/library \
+		-Isrc/core/third_party \
+		-Iapp/macos/Sources/CFuekeyCore/include \
+		$(SDL_CFLAGS) -DHAVE_STB_VORBIS -DHAVE_STB_TRUETYPE -DHAVE_STB_IMAGE -o $@ \
+		tests/genbga_test.c $(GAMELIB) \
+		app/macos/Sources/CFuekeyCore/core_bridge.c \
+		src/library/library.c src/library/favorites.c \
+		src/library/playlist.c src/library/score.c \
+		$(AVF_OBJ) \
 		$(SDL_LIBS) $(AVF_LIBS) -lm -lpthread
 
 $(BUILD)/slice_test: $(CORE) src/core/*.h tests/slice_test.c
@@ -425,6 +445,10 @@ check: test
 	TMPDIR=$(TEST_TMPDIR) SDL_VIDEODRIVER=dummy \
 		SDL_AUDIODRIVER=dummy \
 		./$(BUILD)/letterbox_test tests/fixtures/min7k.bms
+	TMPDIR=$(TEST_TMPDIR) SDL_VIDEODRIVER=dummy \
+		SDL_AUDIODRIVER=dummy \
+		./$(BUILD)/genbga_test tests/fixtures/min7k.bms \
+		/tmp/f169genbgatest
 	TMPDIR=$(TEST_TMPDIR) SDL_AUDIODRIVER=dummy \
 		./$(BUILD)/pathutil_test
 	mkdir -p /tmp/f169i18ntest

@@ -44,9 +44,12 @@
 #define COMBO_BREAK_MAX 512
 
 /* ---- ログ（stdout と、環境変数 FUEKEY169_PLAY_LOG のファイルへ） ---- */
+/* 次曲プリロード（バックグラウンドスレッド）からも書くため、
+ * オープンと書き込みは mutex で直列化する */
 static FILE *g_log_fp = NULL;
+static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static void game_log_open(void)
+static void game_log_open_locked(void)
 {
     if (g_log_fp) return;
     const char *path = getenv("FUEKEY169_PLAY_LOG");
@@ -67,6 +70,13 @@ static void game_log_open(void)
     if (path && *path) g_log_fp = fopen(path, "a");
 }
 
+static void game_log_open(void)
+{
+    pthread_mutex_lock(&g_log_mu);
+    game_log_open_locked();
+    pthread_mutex_unlock(&g_log_mu);
+}
+
 static void game_log(const char *fmt, ...)
 {
     char buf[1024];
@@ -74,6 +84,7 @@ static void game_log(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
+    pthread_mutex_lock(&g_log_mu);
     printf("[game] %s\n", buf);
     fflush(stdout);
     SDL_Log("[game] %s", buf);
@@ -81,6 +92,7 @@ static void game_log(const char *fmt, ...)
         fprintf(g_log_fp, "[game] %s\n", buf);
         fflush(g_log_fp);
     }
+    pthread_mutex_unlock(&g_log_mu);
 }
 
 /* シェル（SwiftUI）側の診断ログ（game.h 参照）。play.log に
@@ -89,6 +101,13 @@ void game_shell_log(const char *msg)
 {
     game_log_open();
     game_log("shell: %s", msg ? msg : "");
+}
+
+/* play.log へ1行書く（game.h 参照）。任意スレッドから呼んでよい */
+void game_log_line(const char *msg)
+{
+    game_log_open();
+    game_log("%s", msg ? msg : "");
 }
 
 /* ---------------- sim イベント（オートプレイ用、realtime_test と同一） -- */
@@ -175,6 +194,47 @@ struct GameSession {
                                    （新基準。game_set_hs_config で渡す） */
     int        display_time_ms; /* 新基準のノーツ表示時間 ms
                                    （game_set_hs_config で渡す） */
+    int        play_movie;      /* プレイ動画（BGA 動画再生）0/1
+                                   （config の play_movie。
+                                   game_set_play_movie で渡す。
+                                   既定 1=ON） */
+    int        show_fast_slow;  /* FAST/SLOW 表示 0/1（config の
+                                   show_fast_slow。
+                                   game_set_show_fast_slow で渡す。
+                                   既定 1=ON） */
+    int        gen_bga;         /* 生成映像の注入 0/1（config の
+                                   gen_bga。game_set_gen_bga で渡す。
+                                   既定 1=ON） */
+    int        genbga_live_enable; /* 次ロード用のライブ注入 0/1
+                                   （game_set_genbga_live で渡す。
+                                   game_finish_load の注入試行で
+                                   消費・解除される） */
+    int        genbga_live_w, genbga_live_h; /* ライブ注入の寸法 */
+    int        genbga_remove_pending; /* 生成失敗時の注入取消
+                                   要求（任意スレッドの
+                                   game_set_genbga_live(0) が立て、
+                                   game_tick がメインスレッドで
+                                   bga_remove_genbga_live する） */
+    /* 生成映像フレームの受け渡し: 任意スレッドの
+     * game_genbga_push_frame が genbga_lock 下でステージング
+     * バッファへコピーして dirty を立て、game_tick が描画前に
+     * 同ロック下で bga_genbga_apply_frame へ反映する（surf/tex
+     * を触るのはメインスレッド側のみ）。pos_ms の外部読み出し
+     * （game_pos_ms）と更新も同じロックで守る。ロックと
+     * バッファは game_begin_load の memset をまたいで保持する */
+    SDL_mutex *genbga_lock;
+    /* 時刻付きフレームキュー（リング）。描画側は先読みで未来
+     * 時刻のフレームを積み、game_tick が譜面位置に最も近い
+     * （pos + 半tick 以内）フレームを選んで反映する。これで
+     * 拍頭の切り替えが描画時間・push タイミングに引きずられず
+     * 拍に合う（2026-12-19 同期遅延対策）。容量は先読み
+     * 100ms / 30fps + 拍頭フレーム分を見て 6 枚 */
+#define GENBGA_QUEUE_MAX 6
+    unsigned char *genbga_stage[GENBGA_QUEUE_MAX]; /* w×h RGBA32 */
+    double     genbga_stage_target[GENBGA_QUEUE_MAX]; /* 対象譜面時刻 ms */
+    int        genbga_stage_w, genbga_stage_h;
+    int        genbga_queue_head;  /* 最古フレームの添字 */
+    int        genbga_queue_count; /* 積まれている枚数 */
 
     /* ゲージ履歴（リザルトの推移グラフ用）: 250ms 間隔で
      * (pos_ms, ゲージ%) をサンプリングする。3600 点で 15 分まで */
@@ -224,10 +284,60 @@ struct GameSession {
     int        guard_done;      /* 暴走検出で手動へ落としたら 1 */
 };
 
+/* 生成映像の受け渡しロックはプロセス共通の静的ミューテックス。
+ * game_begin_load の memset でセッション構造体ごと初期化しても
+ * ロックポインタ自体が上書きされず、外部スレッド
+ * （game_pos_ms / push_frame）がロックを素通りしたり未取得
+ * ロックを解放したりしない。生成は game_create（単一
+ * スレッド前提）で1回だけ行い、破棄しない */
+static SDL_mutex *g_genbga_mutex;
+
 GameSession *game_create(void)
 {
     game_log_open();
-    return calloc(1, sizeof(GameSession));
+    GameSession *gs = calloc(1, sizeof(GameSession));
+    if (gs) {
+        gs->gen_bga = 1;   /* config の既定（ON）に合わせる */
+        gs->play_movie = 1;
+        gs->show_fast_slow = 1;
+        gs->pos_ms = -1.0; /* 開始前は負値（game_pos_ms の契約） */
+        if (!g_genbga_mutex)
+            g_genbga_mutex = SDL_CreateMutex();
+        gs->genbga_lock = g_genbga_mutex;
+    }
+    return gs;
+}
+
+/* genbga_lock の取得/解放（確保失敗時はロック無しで進む。
+ * その場合も単一スレッド利用では壊れない） */
+static void genbga_lock(GameSession *gs)
+{
+    (void)gs;
+    if (g_genbga_mutex) SDL_LockMutex(g_genbga_mutex);
+}
+static void genbga_unlock(GameSession *gs)
+{
+    (void)gs;
+    if (g_genbga_mutex) SDL_UnlockMutex(g_genbga_mutex);
+}
+
+/* pos_ms の更新は game_pos_ms の外部読み出しと競合しないよう
+ * ロック下で行う（メインスレッド内の読み出しは従来どおり
+ * 直接読んでよい。書き手はメインスレッドのみ） */
+static void game_set_pos_ms(GameSession *gs, double pos)
+{
+    genbga_lock(gs);
+    gs->pos_ms = pos;
+    genbga_unlock(gs);
+}
+
+double game_pos_ms(GameSession *gs)
+{
+    if (!gs) return -1.0;
+    genbga_lock(gs);
+    double pos = gs->pos_ms;
+    genbga_unlock(gs);
+    return pos;
 }
 
 static void snapshot_result(GameSession *gs); /* 後方宣言 */
@@ -314,6 +424,9 @@ void game_destroy(GameSession *gs)
     if (!gs) return;
     load_partial_cleanup(gs);
     session_teardown(gs);
+    for (int i = 0; i < GENBGA_QUEUE_MAX; i++)
+        free(gs->genbga_stage[i]);
+    /* ロックはプロセス共通のため破棄しない */
     free(gs);
 }
 
@@ -358,6 +471,109 @@ void game_set_hs_config(GameSession *gs, int hs_mode, int display_time_ms)
     if (display_time_ms > HS_DISPLAY_MS_MAX)
         display_time_ms = HS_DISPLAY_MS_MAX;
     gs->display_time_ms = display_time_ms;
+}
+
+void game_set_play_movie(GameSession *gs, int on)
+{
+    if (!gs) return;
+    gs->play_movie = on ? 1 : 0;
+}
+
+void game_set_show_fast_slow(GameSession *gs, int on)
+{
+    if (!gs) return;
+    gs->show_fast_slow = on ? 1 : 0;
+}
+
+void game_set_gen_bga(GameSession *gs, int on)
+{
+    if (!gs) return;
+    gs->gen_bga = on ? 1 : 0;
+}
+
+void game_set_genbga_live(GameSession *gs, int enable, int w, int h)
+{
+    if (!gs) return;
+    genbga_lock(gs);
+    if (!enable || w < 1 || h < 1 || w > BGA_MAX_DIM ||
+        h > BGA_MAX_DIM) {
+        gs->genbga_live_enable = 0;
+        gs->genbga_queue_count = 0;
+        /* 注入済みなら次 tick で取り消す（黒い疑似土台を
+         * 残さない）。ロード前の解除では bga が無く、
+         * tick 側で何も起きない */
+        gs->genbga_remove_pending = 1;
+        genbga_unlock(gs);
+        return;
+    }
+    if (gs->genbga_stage_w != w || gs->genbga_stage_h != h ||
+        !gs->genbga_stage[0]) {
+        /* 一時配列へ新規確保してから一括差し替える（途中失敗で
+         * 新旧寸法のバッファが混在し、旧寸法の読み書きが
+         * 縮小済みバッファを溢れさせるのを防ぐ） */
+        unsigned char *fresh[GENBGA_QUEUE_MAX] = { NULL };
+        int ok = 1;
+        for (int i = 0; i < GENBGA_QUEUE_MAX; i++) {
+            fresh[i] = malloc((size_t)w * (size_t)h * 4u);
+            if (!fresh[i]) { ok = 0; break; }
+        }
+        if (!ok) {
+            for (int i = 0; i < GENBGA_QUEUE_MAX; i++)
+                free(fresh[i]);
+            gs->genbga_live_enable = 0;
+            genbga_unlock(gs);
+            return;
+        }
+        for (int i = 0; i < GENBGA_QUEUE_MAX; i++) {
+            free(gs->genbga_stage[i]);
+            gs->genbga_stage[i] = fresh[i];
+        }
+        gs->genbga_stage_w = w;
+        gs->genbga_stage_h = h;
+        gs->genbga_queue_head = 0;
+        gs->genbga_queue_count = 0;
+    }
+    gs->genbga_live_enable = 1;
+    gs->genbga_live_w = w;
+    gs->genbga_live_h = h;
+    gs->genbga_remove_pending = 0;
+    genbga_unlock(gs);
+}
+
+void game_genbga_push_frame(GameSession *gs, const unsigned char *rgba,
+                            int w, int h, int pitch, double target_ms)
+{
+    if (!gs || !rgba || w < 1 || h < 1 ||
+        (size_t)pitch < (size_t)w * 4u) return;
+    genbga_lock(gs);
+    if (gs->genbga_stage[0] && gs->genbga_stage_w == w &&
+        gs->genbga_stage_h == h) {
+        /* 満杯なら最古を捨てる（描画が表示より大幅に先行した
+         * 場合や、反映が止まっている場合の安全弁） */
+        if (gs->genbga_queue_count >= GENBGA_QUEUE_MAX) {
+            gs->genbga_queue_head =
+                (gs->genbga_queue_head + 1) % GENBGA_QUEUE_MAX;
+            gs->genbga_queue_count--;
+        }
+        int idx = (gs->genbga_queue_head + gs->genbga_queue_count)
+                  % GENBGA_QUEUE_MAX;
+        for (int y = 0; y < h; y++)
+            memcpy(gs->genbga_stage[idx] + (size_t)y * (size_t)w * 4u,
+                   rgba + (size_t)y * (size_t)pitch,
+                   (size_t)w * 4u);
+        gs->genbga_stage_target[idx] = target_ms;
+        gs->genbga_queue_count++;
+    }
+    genbga_unlock(gs);
+}
+
+void game_genbga_clear_frames(GameSession *gs)
+{
+    if (!gs) return;
+    genbga_lock(gs);
+    gs->genbga_queue_head = 0;
+    gs->genbga_queue_count = 0;
+    genbga_unlock(gs);
 }
 
 /* このセッションで実際に効く倍率。表示時間方式（新基準）では
@@ -636,13 +852,41 @@ int game_begin_load(GameSession *gs, const char *chart_path, int autoplay,
     /* シェル進捗モードの指定も開始をまたいで保持する
      * （game_set_load_shell_ui は begin の前に呼ばれるため） */
     int saved_shell_ui = gs->load_shell_ui;
+    /* 生成映像の設定・次ロード用ライブ注入設定・フレーム
+     * 受け渡し状態（ロック／ステージング）も保持する
+     * （game_set_gen_bga / game_set_genbga_live は begin の
+     * 前に呼ばれる。所有権はセッションのまま移す） */
+    int saved_gen_bga = gs->gen_bga;
+    int saved_play_movie = gs->play_movie;
+    int saved_fast_slow = gs->show_fast_slow;
+    int saved_live_enable = gs->genbga_live_enable;
+    int saved_live_w = gs->genbga_live_w;
+    int saved_live_h = gs->genbga_live_h;
+    unsigned char *saved_stage[GENBGA_QUEUE_MAX];
+    for (int i = 0; i < GENBGA_QUEUE_MAX; i++)
+        saved_stage[i] = gs->genbga_stage[i];
+    int saved_stage_w = gs->genbga_stage_w;
+    int saved_stage_h = gs->genbga_stage_h;
 
     /* 前のプレイの BGM テールが残っていたらここで止める
      * （リザルトを離れずに次のプレイへ来た場合の持ち越し防止） */
     game_stop_tail();
     load_partial_cleanup(gs);
     session_teardown(gs);
+    /* pos_ms を含む初期化は、外部スレッドの game_pos_ms /
+     * game_genbga_push_frame と競合しないようロック下で行う。
+     * 前曲の未反映フレームは持ち越さない（dirty は落とす） */
+    genbga_lock(gs);
     memset(gs, 0, sizeof *gs);
+    gs->genbga_lock = g_genbga_mutex;
+    for (int i = 0; i < GENBGA_QUEUE_MAX; i++)
+        gs->genbga_stage[i] = saved_stage[i];
+    gs->genbga_stage_w = saved_stage_w;
+    gs->genbga_stage_h = saved_stage_h;
+    gs->genbga_queue_head = 0;
+    gs->genbga_queue_count = 0;
+    gs->pos_ms = -1.0;
+    genbga_unlock(gs);
     gs->dark_mode = saved_dark;
     gs->win_frame_valid = saved_frame_valid;
     gs->win_x = saved_fx; gs->win_y = saved_fy;
@@ -651,6 +895,12 @@ int game_begin_load(GameSession *gs, const char *chart_path, int autoplay,
     gs->hs_mode = saved_hs_mode;
     gs->display_time_ms = saved_display_ms;
     gs->load_shell_ui = saved_shell_ui;
+    gs->gen_bga = saved_gen_bga;
+    gs->play_movie = saved_play_movie;
+    gs->show_fast_slow = saved_fast_slow;
+    gs->genbga_live_enable = saved_live_enable;
+    gs->genbga_live_w = saved_live_w;
+    gs->genbga_live_h = saved_live_h;
     if (saved_key_valid) {
         gs->key_cfg = saved_key_cfg;
         gs->key_cfg_valid = 1;
@@ -767,7 +1017,13 @@ int game_begin_load(GameSession *gs, const char *chart_path, int autoplay,
         game_log("renderer output: %dx%d (window %dx%d pt, logical %dx%d)",
                  ow, oh, ww, wh, LOGICAL_W, LOGICAL_H);
     }
-    SDL_StartTextInput(); /* 念のため（キーイベントの素通し用） */
+    /* テキスト入力は使わない。StartTextInput すると SDL ビューが
+     * IME の入力先になり、プレイ中のレーンキーで日本語入力の
+     * 予測変換ウィンドウが画面左上に出てしまう（2026-12-19
+     * 本人報告）。キーイベント自体はテキスト入力なしで届くし、
+     * 本線はシェルの NSEvent 注入経路。検索欄の IME はシェル
+     * ウィンドウ側なので影響しない */
+    SDL_StopTextInput();
     gs->ld_t_window = SDL_GetTicks();
 
     /* ロード中画面のために PlayView をここで生成する（従来は
@@ -845,9 +1101,34 @@ int game_finish_load(GameSession *gs, char *err, int err_size)
     /* BGA: 進捗が数値で取れない工程なので文言のみ */
     game_load_stage(gs, "BGAを準備しています");
     gs->bga = calloc(1, sizeof(BgaBank));
-    bga_bank_load(gs->bga, gs->chart);
+    bga_bank_load_ex(gs->bga, gs->chart, gs->play_movie);
     game_log("bga: loaded=%d movies=%d", gs->bga->loaded_count,
              gs->bga->movie_count);
+    /* 生成映像（config の gen_bga）: シェルがリアルタイム描画
+     * する映像を疑似・土台 BGA としてライブ注入する。条件
+     * （ON・ライブ設定あり・読み込めた土台 BGA が無い）は
+     * ここ＋bga_inject_genbga_live 側で判定する。square 判定
+     * ログより前に行うため、注入されれば 1:1 レイアウト判定
+     * にも乗る。ライブ設定はこのロードで消費する（次の曲へ
+     * 持ち越さない。ステージングバッファは演奏中保持する） */
+    if (gs->genbga_live_enable) {
+        if (gs->gen_bga) {
+            int gid = bga_inject_genbga_live(gs->bga, gs->chart,
+                                             gs->genbga_live_w,
+                                             gs->genbga_live_h);
+            if (gid >= 0)
+                game_log("genbga: injected live id=%d %dx%d", gid,
+                         gs->bga->images[gid].src_w,
+                         gs->bga->images[gid].src_h);
+            else
+                game_log("genbga: live not injected %dx%d",
+                         gs->genbga_live_w, gs->genbga_live_h);
+        } else {
+            game_log("genbga: disabled (gen_bga=0), skipped live %dx%d",
+                     gs->genbga_live_w, gs->genbga_live_h);
+        }
+        gs->genbga_live_enable = 0;
+    }
     Uint32 t_bga = SDL_GetTicks();
     /* フックは必ず戻す（演奏中の追随ロードで呼ばれ得るため） */
     miyoo_load_progress_cb = NULL;
@@ -867,6 +1148,7 @@ int game_finish_load(GameSession *gs, char *err, int err_size)
     playview_set_header_mode(gs->view, gs->ld_header_mode);
     playview_set_dark_mode(gs->view, gs->dark_mode);
     playview_set_judge_y_offset(gs->view, gs->judge_y_offset);
+    playview_set_show_fast_slow(gs->view, gs->show_fast_slow);
     playview_set_key_config(gs->view, &gs->key_cfg);
     /* ヒット演出: 判定確定のたびに playview 内の fx へ橋渡しする */
     gs->judge.on_judge = game_fx_on_judge;
@@ -879,7 +1161,7 @@ int game_finish_load(GameSession *gs, char *err, int err_size)
     gs->pressed_count = 0;
     gs->heartbeat_last = SDL_GetTicks();
     gs->started = 1;
-    gs->pos_ms = -gs->player.lead_in_ms;
+    game_set_pos_ms(gs, -gs->player.lead_in_ms);
 
     {
         Uint32 t_end = SDL_GetTicks();
@@ -947,6 +1229,9 @@ static void do_rewind(GameSession *gs, int back)
                         &lp);
     if (m >= 0) {
         playview_fx_clear(gs->view);   /* 巻き戻しで演出も消す */
+        /* 生成映像の未来フレームも捨てる（シェルの検出待ちに
+         * しない。ポンプは位置の巻き戻しを見て再描画する） */
+        game_genbga_clear_frames(gs);
         gs->last_poor_ms = lp;
         gs->prev_poor = gs->judge.count[JUDGE_POOR];
         /* ゲージ履歴も復元位置より後を切り捨て、コンボ切れ検出の
@@ -1263,7 +1548,7 @@ int game_tick(GameSession *gs)
     if (!gs->paused) {
         player_update(&gs->player, clock);
         double pos = player_pos_ms(&gs->player, clock);
-        gs->pos_ms = pos;
+        game_set_pos_ms(gs, pos);
         /* 判定系は jpos（pos＋判定オフセット）で駆動する（Miyoo版と
          * 同じ流儀）。オートプレイの sim イベントも jpos の時間軸で
          * 発火させるため、オフセットがあっても押下位置そのもの
@@ -1313,6 +1598,43 @@ int game_tick(GameSession *gs)
             pos >= 0 && gs->break_count < COMBO_BREAK_MAX)
             gs->break_pos[gs->break_count++] = pos;
         gs->hist_prev_combo = gs->judge.combo;
+    }
+
+    /* 生成映像フレームの反映: 時刻付きキューから、対象時刻が
+     * 譜面位置 + 半tick（60Hz tick の量子化誤差を前後均等に
+     * する）以内で最も新しいフレームを選び、描画前にメイン
+     * スレッド側で surf/テクスチャへ反映する。選んだフレーム
+     * 以前は捨て、未来のフレームは次 tick 以降に残す。
+     * 拍頭フレームは対象時刻 = 拍時刻で積まれるため、切り替え
+     * は tick 量子化の ±8.3ms 以内で拍に合う。bga がまだ無い
+     * 間はキューを保持し、ロード後の初 tick で反映する */
+    if (gs->bga) {
+        genbga_lock(gs);
+        if (gs->genbga_remove_pending) {
+            gs->genbga_remove_pending = 0;
+            gs->genbga_queue_count = 0;
+            genbga_unlock(gs);
+            bga_remove_genbga_live(gs->bga, gs->chart);
+            genbga_lock(gs);
+        }
+        int pick = -1; /* キュー内オフセット（0=最古） */
+        for (int i = 0; i < gs->genbga_queue_count; i++) {
+            int idx = (gs->genbga_queue_head + i) % GENBGA_QUEUE_MAX;
+            if (gs->genbga_stage_target[idx] <= gs->pos_ms + 8.3)
+                pick = i;
+        }
+        if (pick >= 0) {
+            int idx = (gs->genbga_queue_head + pick)
+                      % GENBGA_QUEUE_MAX;
+            bga_genbga_apply_frame(gs->bga, gs->genbga_stage[idx],
+                                   gs->genbga_stage_w,
+                                   gs->genbga_stage_h,
+                                   gs->genbga_stage_w * 4);
+            gs->genbga_queue_head =
+                (idx + 1) % GENBGA_QUEUE_MAX;
+            gs->genbga_queue_count -= pick + 1;
+        }
+        genbga_unlock(gs);
     }
 
     /* --- 描画 --- */

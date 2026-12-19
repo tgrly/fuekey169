@@ -8,8 +8,8 @@ import SwiftUI
 ///
 /// 対象の所在（実コードで確認した全て）:
 /// - App Support/FUEKEY169/cache/ 以下すべて
-///   （previews／thumbs／logos／upscale／videoconv_ng／
-///   library_cache.tsv、その他残存ファイル）
+///   （previews／thumbs／logos／upscale／genbga／
+///   videoconv_ng／library_cache.tsv、その他残存ファイル）
 /// - 曲フォルダ内の cache/upscale にある変換出力
 ///   （動画変換 {stem}__{元拡張子}.mp4 と、アップスケール
 ///   {stem}__realesr…__x{n}__{hash16}.mp4/.png(+.json) の
@@ -52,11 +52,15 @@ enum CacheStore {
         let cacheDir = AppSettings.cacheDir
 
         // App Support/cache 直下の既知サブディレクトリ＋ファイル
+        // （genbga は旧・事前生成方式のキャッシュ。現行は
+        // リアルタイム描画で新規作成されないが、旧分を
+        // 消せるよう表示・削除対象として残す）
         let known: [(String, String)] = [
             ("previews", "プレビュー"),
             ("thumbs", "サムネイル"),
             ("logos", "曲名ロゴ"),
             ("upscale", "アップスケール変換"),
+            ("genbga", "生成BGA映像"),
             ("videoconv_ng", "動画変換マーカー"),
         ]
         var accounted = Set<String>()

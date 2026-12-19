@@ -48,6 +48,16 @@ struct PlayView {
     double fx_last_pos;     /* 前回描画の譜面位置（dt 算出用） */
     /* 判定表示の縦位置オフセット px（config の judge_y_offset） */
     int judge_y_offset;
+    /* FAST/SLOW 表示 0/1（config の show_fast_slow。既定 1） */
+    int show_fast_slow;
+    /* 生成映像ミス割り込みの状態。判定時刻は jpos（判定
+     * オフセット込み）基準で描画位置とずれるため、ミス
+     * カウントの増加を描画側で検出して譜面位置で計時する。
+     * 次の判定が GREAT 等でも 240ms 完走させる */
+    int miss_seen_count;
+    int miss_seen_bad;
+    int miss_kind;          /* -1=なし */
+    double miss_start_pos;
     /* スクラッチの画面位置（config の scratch_pos_5 / _7。
      * 0=左端（既定）/ 1=右端。対象は 5/7keys のみ）。
      * playview_set_key_config で Config から取り込む */
@@ -71,10 +81,6 @@ struct PlayView {
     double ambient_src_since;
     long   margin_frame;
     long   ambient_next_update;
-    /* 余白モード3（平均色）のキャッシュ */
-    int avg_src_id;
-    double avg_src_since;
-    int avg_r, avg_g, avg_b;
     /* 直近フレームの所要（診断用） */
     double bga_ms, margin_ms;
     /* キーキャップ表示ラベル [モード][レーン]（keycfg で短縮済み） */
@@ -371,7 +377,10 @@ static void ln_cap_white(PlayView *pv, int x, int y, int w)
     fill_rect(pv, x + w - 1, y, 1, 8, COL_INK, 255);
 }
 static const char *JUDGE_NAME[JUDGE_KIND_COUNT] = {
-    "PGREAT", "GREAT", "GOOD", "BAD", "POOR", "POOR"
+    /* PGREAT も「GREAT」表記で、色（オレンジ）だけで区別する
+     * （2026-12-19 本人決定の色分け案。判定カウント・リザルト
+     * の内訳表記は PGREAT のまま） */
+    "GREAT", "GREAT", "GOOD", "BAD", "POOR", "POOR"
 };
 /* 判定色は fx.h の FX_JUDGE_COL が正本（判定フォント色と
  * ヒット演出の色を一元化。2026-12-09 に playview 内の
@@ -577,7 +586,7 @@ static void pv_ambient_update(PlayView *pv, const BgaImage *img, int src_id,
      * 動画だけ更新間隔ごとに作り直す（ブレンドで滑らかに
      * 追従する。候補生成は約4400画素のサンプリング＋ぼかしで
      * 10フレームに1回だけ） */
-    int periodic = img->is_movie &&
+    int periodic = (img->movie != NULL || img->is_live) &&
                    pv->margin_frame >= pv->ambient_next_update;
     if (!changed && !periodic) return;
     if (pv->ambient_valid && !dims_changed &&
@@ -643,36 +652,18 @@ static void pv_draw_margin_background(PlayView *pv, BgaBank *bank,
         }
         return;
     }
+    if (pv->margin_mode == 3) {
+        /* 外観に追従: ライト=白 / ダーク=黒（2026-12-19 本人指示で
+         * 旧「平均色淡色」を置換。設定値 3 のまま読み替える。
+         * 画像情報を使わないため取得より前に分岐する） */
+        Uint8 v = pv->dark_mode ? 0 : 255;
+        fill_rect(pv, area->x, area->y, area->w, area->h, v, v, v, 255);
+        return;
+    }
     int src_id = -1;
     const BgaImage *img = pv_primary_image(bank, st, &src_id);
     double src_since = src_id == st->base_bmp ? st->base_since_ms
                                               : st->layer_since_ms;
-    if (pv->margin_mode == 3) {
-        if (!img) {
-            fill_rect(pv, area->x, area->y, area->w, area->h, 16, 13, 11, 255);
-            return;
-        }
-        if (src_id != pv->avg_src_id || src_since != pv->avg_src_since) {
-            long sr = 0, sg = 0, sb = 0, sn = 0;
-            long total = (long)img->w * img->h;
-            for (long i = 0; i < total; i += 16) {
-                int px[4];
-                pv_sample(img, (int)(i % img->w), (int)(i / img->w), px);
-                sr += px[0]; sg += px[1]; sb += px[2]; sn++;
-            }
-            if (sn > 0) {
-                pv->avg_r = (int)(sr / sn); pv->avg_g = (int)(sg / sn);
-                pv->avg_b = (int)(sb / sn);
-            }
-            pv->avg_src_id = src_id;
-            pv->avg_src_since = src_since;
-        }
-        fill_rect(pv, area->x, area->y, area->w, area->h,
-                  (Uint8)lrint(pv->avg_r * 0.28 + 255 * 0.72),
-                  (Uint8)lrint(pv->avg_g * 0.28 + 255 * 0.72),
-                  (Uint8)lrint(pv->avg_b * 0.28 + 255 * 0.72), 255);
-        return;
-    }
     /* モード 4: ぼかし拡散 */
     if (img) pv_ambient_update(pv, img, src_id, src_since, area);
     if (pv->ambient_valid && pv->ambient_tex) {
@@ -721,6 +712,86 @@ static void pv_render_bga(PlayView *pv, BgaBank *bank, const BgaState *st,
                 pv_fit_rect(primary, area, &fit);
                 pv_draw_fit_shadow(pv, fit);
             }
+        }
+    }
+    SDL_RenderSetClipRect(pv->ren, NULL);
+}
+
+/* 生成映像（ZIDOEIZO）へのミス割り込み要素（2026-12-19
+ * 本人指示）: BAD / POOR / EMPTY POOR の判定直後 240ms だけ、
+ * BGA 領域へグリッチ帯（横帯数本＋枠フラッシュ）を重ねて、
+ * BGA 側でもミスが分かるようにする。表示側の矩形描画のみで
+ * 生成映像の描画スレッド・テキスト面積予算には触れないため
+ * 負荷はほぼ増えない。連続ミスでは最新判定で再発火するだけ
+ * で、帯の本数・不透明度に上限があるため破綻しない。
+ * 通常 BGA（土台がライブ注入画像でない）では出さない */
+static void pv_genbga_miss_overlay(PlayView *pv, BgaBank *bank,
+                                   const BgaState *st,
+                                   const SDL_Rect *area,
+                                   const Judge *jg, double pos)
+{
+    if (!bank || !jg || !area) return;
+    if (area->w <= 0 || area->h <= 0) return;
+    /* ミスカウントの増加で発火を検出し、描画側の譜面位置で
+     * 計時する（判定オフセットで発火がずれない。リワインド
+     * でカウントが減ったら状態を戻す） */
+    int miss_total = jg->count[JUDGE_BAD] + jg->count[JUDGE_POOR]
+                   + jg->count[JUDGE_EMPTY_POOR];
+    if (miss_total != pv->miss_seen_count) {
+        if (miss_total > pv->miss_seen_count) {
+            /* 同一描画間隔で GOOD 等が後続しても発火漏れしない
+             * よう、種別は BAD カウントの増加有無で決める */
+            pv->miss_kind = jg->count[JUDGE_BAD] > pv->miss_seen_bad
+                ? JUDGE_BAD : JUDGE_POOR;
+            pv->miss_start_pos = pos;
+        } else {
+            pv->miss_kind = -1;
+        }
+        pv->miss_seen_count = miss_total;
+        pv->miss_seen_bad = jg->count[JUDGE_BAD];
+    }
+    if (pv->miss_kind < 0) return;
+    double age = pos - pv->miss_start_pos;
+    if (age < 0.0 || age >= 240.0) return;
+    const BgaImage *primary = pv_primary_image(bank, st, NULL);
+    if (!primary || !primary->is_live) return;
+
+    double k = 1.0 - age / 240.0;   /* 1→0 の減衰 */
+    /* BAD はオレンジ、POOR 系は赤（判定色より強く出す） */
+    Uint8 cr = 220, cg = 38, cb = 38;
+    if (pv->miss_kind == JUDGE_BAD) { cr = 234; cg = 88; cb = 12; }
+    /* 帯の位置は発火時刻から決定的に散らす（毎フレーム
+     * 変わるとちらつくため、同一ミスでは固定。負値の
+     * unsigned 変換は未定義動作のため符号付きを経由する） */
+    unsigned int seed =
+        (unsigned int)(long long)(pv->miss_start_pos * 0.5)
+            * 2654435761u
+        + (unsigned int)pv->miss_kind * 97u;
+    SDL_RenderSetClipRect(pv->ren, area);
+    for (int i = 0; i < 4; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        int y = area->y + (int)((seed >> 8) % (unsigned int)area->h);
+        int h = 10 + (int)((seed >> 20) % 22u);
+        int xoff = (int)((seed >> 14) % 65u) - 32;
+        Uint8 a = (Uint8)(150.0 * k);
+        fill_rect(pv, area->x + xoff, y, area->w, h, cr, cg, cb, a);
+        /* 帯の縁に細い明線を添えてグリッチらしくする */
+        fill_rect(pv, area->x - xoff, y + h, area->w, 3,
+                  255, 255, 255, (Uint8)(110.0 * k));
+    }
+    /* 枠フラッシュ（内側 6px） */
+    {
+        Uint8 a = (Uint8)(170.0 * k);
+        fill_rect(pv, area->x, area->y, area->w, 6, cr, cg, cb, a);
+        fill_rect(pv, area->x, area->y + area->h - 6, area->w, 6,
+                  cr, cg, cb, a);
+        /* 左右辺は上下辺と重なる四隅を避けて二重ブレンド
+         * しない */
+        if (area->h > 12) {
+            fill_rect(pv, area->x, area->y + 6, 6, area->h - 12,
+                      cr, cg, cb, a);
+            fill_rect(pv, area->x + area->w - 6, area->y + 6, 6,
+                      area->h - 12, cr, cg, cb, a);
         }
     }
     SDL_RenderSetClipRect(pv->ren, NULL);
@@ -784,14 +855,15 @@ int playview_square_bga_layout(const BmsChart *c, const BgaBank *bank,
  * 違うため、area 基準で換算する。画面の読み戻しはせず、
  * 縮小画像の該当画素（約150画素）を読むだけなので
  * 毎フレームでも軽い。ambient が無い／他モードのときは
- * モードごとの地色から決める（オレンジ単色・柑橘グラデ・
- * 淡色は明るい地として扱い、従来モードは映像が全面に
- * 伸びるため暗い地として扱う） */
+ * モードごとの地色から決める（オレンジ単色・柑橘グラデは
+ * 明るい地、外観追従はライト=白/ダーク=黒、従来モードは
+ * 映像が全面に伸びるため暗い地として扱う） */
 static double pv_square_counts_bg_lum(PlayView *pv,
                                       const SDL_Rect *area)
 {
     if (pv->margin_mode != 4) {
         if (pv->margin_mode == 0) return 0.0;
+        if (pv->margin_mode == 3) return pv->dark_mode ? 0.0 : 255.0;
         return 200.0;
     }
     if (!pv->ambient_valid || pv->ambient_w <= 0 || pv->ambient_h <= 0)
@@ -1003,12 +1075,11 @@ PlayView *playview_create(SDL_Renderer *ren)
     pv->ren = ren;
     pv->margin_mode = 4;
     pv->header_mode = 1;
+    pv->show_fast_slow = 1;   /* config の既定（ON）に合わせる */
+    pv->miss_kind = -1;
     pv->counts_lum_smooth = -1.0;
     pv->ambient_src_id = -1;
     pv->ambient_src_since = -1.0;
-    pv->avg_src_id = -1;
-    pv->avg_src_since = -1.0;
-    pv->avg_r = pv->avg_g = pv->avg_b = 128;
 
     char path[1024];
     if (fontpath_find(0, path, sizeof path)) pv->font = fontjp_load(path);
@@ -1175,6 +1246,17 @@ int playview_judge_y_offset(const PlayView *pv)
     return pv ? pv->judge_y_offset : 0;
 }
 
+void playview_set_show_fast_slow(PlayView *pv, int on)
+{
+    if (!pv) return;
+    pv->show_fast_slow = on ? 1 : 0;
+}
+
+int playview_show_fast_slow(const PlayView *pv)
+{
+    return pv ? pv->show_fast_slow : 1;
+}
+
 /* トースト表示（HS変更・オートプレイ切替のフィードバック）。
  * now_ms は譜面位置で、表示は 1.2 秒間（ポーズ中は譜面位置が
  * 止まるため表示も止まる） */
@@ -1197,6 +1279,7 @@ void playview_fx_clear(PlayView *pv)
 {
     if (!pv) return;
     fx_clear(&pv->fx);
+    pv->miss_kind = -1;   /* グリッチ割り込みも消す（再通過で再出現させない） */
 }
 
 int playview_dark_mode(const PlayView *pv)
@@ -1576,21 +1659,16 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
                   pt->cr, pt->cg, pt->cb, (Uint8)(a * 230.0f));
     }
 
-    /* 判定表示＋コンボ＋FAST/SLOW。ポップアップは発生直後
-     * 1.3倍→等倍へ 220ms ease-out で縮みながら 10px せり上がり、
-     * 表示 500ms の最後 120ms は背景色へブレンドして消える
-     * （motion-design 基準 200〜350ms の範囲）。縦位置は設定
-     * judge_y_offset でポップアップ一式が上下する */
+    /* 判定表示＋コンボ＋FAST/SLOW。ポップアップは等倍固定で
+     * 表示 500ms の最後 120ms だけ背景色へブレンドして消える
+     * （判定ごとの拡大アニメーションは 2026-12-19 本人指示で
+     * 廃止。等倍固定ならラスタライズも 1 サイズ分で済む）。
+     * 縦位置は設定 judge_y_offset でポップアップ一式が上下する */
     if (jg->last_kind >= 0 && pos - jg->last_pos_ms < 500.0) {
         const int *col = FX_JUDGE_COL[pv->dark_mode][jg->last_kind];
         if (g_bold) {
             double age = pos - jg->last_pos_ms;
-            double mt = age / 220.0;
-            if (mt < 0.0) mt = 0.0;
-            if (mt > 1.0) mt = 1.0;
-            double ease = 1.0 - (1.0 - mt) * (1.0 - mt) * (1.0 - mt);
-            int jsize = (int)(54.0 * (1.3 - 0.3 * ease) + 0.5);
-            int rise = (int)((1.0 - ease) * 10.0);
+            const int jsize = 54;   /* 等倍固定（拡大廃止） */
             double fade = 1.0;
             if (age > 380.0) fade = (500.0 - age) / 120.0;
             if (fade < 0.0) fade = 0.0;
@@ -1604,7 +1682,7 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
             int jw = fontjp_text_width(g_bold, jname, jsize);
             int jx = lane_x + lane_w_total / 2 - jw / 2;
             fontjp_draw(g_bold, g_ren, jx,
-                        judge_y - 170 + pv->judge_y_offset - rise,
+                        judge_y - 170 + pv->judge_y_offset,
                         jname, jsize, jcr, jcg, jcb);
             /* コンボは判定文字のモーションに連動させない
              * （2026-12-08 本人指摘: 拡大で jx が動くたび数字の
@@ -1630,11 +1708,12 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
                             pv->pal_bg[0], pv->pal_bg[1], pv->pal_bg[2]);
             pv_draw_tab(g_bold, g_ren, cx, cy, buf, 30,
                         icr, icg, icb);
-            if (jg->last_dir == JUDGE_DIR_FAST)
+            if (pv->show_fast_slow && jg->last_dir == JUDGE_DIR_FAST)
                 fontjp_draw(g_bold, g_ren, lane_x + lane_w_total - 78,
                             judge_y - 150 + pv->judge_y_offset,
                             "FAST", 20, 41, 151, 255);
-            else if (jg->last_dir == JUDGE_DIR_SLOW)
+            else if (pv->show_fast_slow &&
+                     jg->last_dir == JUDGE_DIR_SLOW)
                 fontjp_draw(g_bold, g_ren, lane_x + lane_w_total - 78,
                             judge_y - 150 + pv->judge_y_offset,
                             "SLOW", 20, 234, 88, 12);
@@ -1690,12 +1769,19 @@ void playview_draw(PlayView *pv, const BmsChart *c, Judge *jg, Player *pl,
         bga_area.h = square ? 914 : bga_area.w * 9 / 16;
     }
     {
-        /* BGA は譜面定義の通常経路のみ描く。BGA 定義が無い譜面への
-         * 生成 BGA（旧 GENBGA / ZIDOIEZO 由来）は 2026-12-10 の
-         * 本人指示で撤廃した（再実装は別形態を予定）。 */
+        /* BGA は譜面定義の通常経路のみ描く。BGA 無し譜面への
+         * 生成映像（旧 GENBGA / ZIDOIEZO 由来、2026-12-10 に
+         * 一度撤廃）は 2026-12-19 に別形態で再実装した: シェル
+         * 側がプレイ中にリアルタイム描画したフレームを疑似・
+         * 土台 BGA としてバンクへ流し込む（game.c /
+         * bga_inject_genbga_live。
+         * config の gen_bga で ON/OFF）のため、描画側は通常の
+         * 土台 BGA としてそのまま描くだけでよい。 */
         BgaState st;
         bga_state_at(c, pos, last_poor_ms, &st);
         pv_render_bga(pv, bank, &st, &bga_area);
+        /* 生成映像時のみ、BAD/POOR 直後にグリッチ帯を割り込ませる */
+        pv_genbga_miss_overlay(pv, bank, &st, &bga_area, jg, pos);
     }
     {
         SDL_SetRenderDrawColor(g_ren, pv->pal_line[0], pv->pal_line[1], pv->pal_line[2], 255);

@@ -50,6 +50,9 @@ typedef struct {
     const char *folder;          /* 走査ルートからの相対フォルダパス
                                     （'/' 区切り、ルート直下は ""）。
                                     ディスク上の生バイト列 */
+    int         has_base_bga;    /* 土台 BGA が実在ファイルを参照
+                                    しているか（parsed 時のみ有効。
+                                    選曲 ZIDOEIZO チップ判定用） */
 } FuekeySongInfo;
 
 /* root 以下を走査して enrich まで行う。成功で曲数、root が開けない
@@ -120,6 +123,21 @@ int  fuekey169_config_header_mode(void);  /* 0=A（消す）/ 1=B（移す） */
 void fuekey169_config_set_header_mode(int mode);
 int  fuekey169_config_autoplay(void);     /* オートプレイ 0/1（既定 0） */
 void fuekey169_config_set_autoplay(int on);
+/* BGA 無し譜面への生成映像 0/1（既定 1=ON。config の gen_bga。
+ * setter は即保存する。ON のとき、シェルがリアルタイム描画
+ * する映像が疑似・土台 BGA としてライブ注入される。注入
+ * 条件は fuekey169_game_set_genbga_live 参照） */
+int  fuekey169_config_gen_bga(void);
+void fuekey169_config_gen_bga_set(int on);
+/* プレイ動画（BGA 動画再生）0/1（既定 1=ON。config の
+ * play_movie。setter は即保存する。OFF では動画 BGA を
+ * 再生せず黒表示。静止画 BGA と生成映像は別設定） */
+int  fuekey169_config_play_movie(void);
+void fuekey169_config_set_play_movie(int on);
+/* FAST/SLOW ジャッジ表示 0/1（既定 1=ON。config の
+ * show_fast_slow。setter は即保存する） */
+int  fuekey169_config_show_fast_slow(void);
+void fuekey169_config_set_show_fast_slow(int on);
 int  fuekey169_config_dark_mode(void);
 void fuekey169_config_set_dark_mode(int on);
 /* ロード完了で選曲画面へ自動遷移 0/1（既定 0=しない。
@@ -231,6 +249,36 @@ typedef struct {
 
 void *fuekey169_game_create(void);
 void  fuekey169_game_destroy(void *session);
+
+/* 次にロードする譜面用の生成映像（リアルタイム描画、720x720
+ * 想定）設定。BGA 無し譜面への疑似・土台 BGA ライブ注入用
+ * で、フレーム生成はシェル側の担当。設定は保持され、次回の
+ * fuekey169_game_begin_load / fuekey169_game_start でセッション
+ * へ渡り、ロード完了時に w×h のライブ注入を試みる。
+ * enable=0 または w/h が不正（0 以下・1920 超）で解除。
+ * 注入される条件: config の gen_bga が ON、譜面に読み込めた
+ * 土台 BGA が無いこと。設定は1回分のロードで消費される
+ * ため、リトライ時は改めて設定すること。セッション生成前
+ * に呼んでも保持され、次のロードに適用される。begin 後
+ * finish 前に呼んだ場合は現行セッションへ直接届く */
+void fuekey169_game_set_genbga_live(int enable, int w, int h);
+
+/* 生成映像フレーム（RGBA32、1 行 pitch バイト）を現行
+ * セッションへ渡す。任意スレッドから呼んでよい（内部で
+ * ステージングへコピーされ、描画前にメインスレッド側で
+ * 反映される）。セッションが無い場合、設定済み寸法と一致
+ * しない場合、pitch < w*4、rgba が NULL の場合は無視 */
+void fuekey169_game_genbga_push_frame(const unsigned char *rgba,
+                                      int w, int h, int pitch,
+                                      double target_ms);
+
+/* 積まれている生成映像フレームを捨てる（リワインド時） */
+void fuekey169_game_genbga_clear_frames(void);
+
+/* 現行セッションの譜面位置 ms（任意スレッドから呼んで
+ * よい）。セッションが無い場合・開始前・リードイン中は
+ * 負値。生成映像エンジンはこの位置でフレームを描く */
+double fuekey169_game_pos_ms(void);
 
 /* 演奏開始。成功で 1、失敗で 0（err に理由）。余白モード／
  * ハイスピード／マスターボリューム／判定オフセットは読み込み済み
@@ -364,6 +412,29 @@ int fuekey169_playlist_create(char *out_name, int out_size);
 /* name のプレイリストファイル自体を削除する。成功で 1 */
 int fuekey169_playlist_delete(const char *name);
 
+/* プレイリスト名を変更する。new_name が有効で既存名と重複せず
+ * old_name が存在する場合に改名し 1 を返す（old==new は成功扱い）。
+ * 現在ロード中のプレイリストが改名対象なら、ロード中状態の名前も
+ * 追随する（エントリはそのまま）。失敗で 0（元ファイルは無事） */
+int fuekey169_playlist_rename(const char *old_name, const char *new_name);
+
+/* ---- 次曲プリロード（プレイリスト連続再生用） ---- */
+
+/* chart_path の譜面をパースし、音源全件を一度デコードして破棄
+ * （QOA ディスクキャッシュ＋ページキャッシュ温め。sound.h の
+ * bank_load_preload 参照）し、BGA 素材ファイル（#BMP 定義の実
+ * ファイル）を読み込んでページキャッシュを温める（デコードは
+ * しない）。演奏中にバックグラウンドスレッド（utility QoS 想定）
+ * から呼んでよい。演奏中セッションの状態（ミキサー統計・ロード
+ * 進捗・常駐量表示・発音中ボイス）には触れない。
+ * 戻り値は所要 ms（>=0）。譜面が読めない等の失敗で -1。
+ * 結果は play.log に "preload: <path> <ms>ms (...)" として残る */
+int fuekey169_preload_chart(const char *chart_path);
+
+/* 実行中の次曲プリロードを早期中断させる（任意スレッド可。
+ * sound.h の bank_preload_cancel 参照） */
+void fuekey169_preload_cancel(void);
+
 /* ---- サムネイルキャッシュ／ホバープレビュー ---- */
 /*
  * どちらも戻り値はブリッジ内部のバッファで、次の呼び出しまで有効
@@ -403,6 +474,35 @@ int fuekey169_preview_clear_ng(const char *chart_path,
  * fuekey169_preview_gif が GIF を作れる条件と同じ判定で、
  * 曲名ロゴサムネイルの対象曲（BGA 素材なし）の切り分けに使う */
 int fuekey169_chart_has_base_bga(const char *chart_path);
+
+/* 譜面の構造データ JSON（生成映像の生成側が使う。呼び出し側が
+ * free する。失敗時 NULL）。形式:
+ *   {"title":"...","artist":"...","genre":"...","bpm":主BPM,
+ *    "durationMs":123456,"endMs":123456,
+ *    "stagefile":"絶対パス or 空",
+ *    "hasBaseBga":0/1,"seed":234567,"onsetsMs":[..],
+ *    "structure":{"sections":[{"start":小節,"len":小節,
+ *                               "label":整数}],
+ *                 "rhythm":{"nokick":[{"start":小節,"len":小節,
+ *                                       "trend":"rise"}],
+ *                           "rolls":[{"beat":拍,"len":拍,
+ *                                      "per":4}]},
+ *                 "groups":[{"kind":"section","len":小節,
+ *                             "starts":[小節]}]}}
+ * title/artist/genre は UTF-8 変換済み。bpm は主 BPM（テンポ
+ * 区間のうち演奏時間が最長の BPM。初期 BPM とは限らない）。
+ * seed は譜面パス＋title＋artist のハッシュから
+ * 200000..299999。onsetsMs は notes＋bgm の発音時刻（ms、
+ * 昇順・重複除去、上限 20000 件で間引き）。
+ * hasBaseBga は fuekey169_chart_has_base_bga と同じ判定。
+ * endMs はリザルト遷移時刻（durationMs＋最終小節長。
+ * player の finished 条件と同じ）で、生成映像は outro の
+ * 曲情報表示をこの時刻まで描き続ける。
+ * structure は小節ごとの発音密度からの推定（セクション境界・
+ * 密度急落区間 nokick・境界直前の細かい連打 rolls・同密度
+ * セクションのグループ化）。拍は 4/4 前提の近似
+ * （1小節=4拍換算） */
+char *fuekey169_chart_genbga_json(const char *chart_path);
 /* ホバープレビューの同期ウィンドウ情報。GIF と音声はこの
  * ウィンドウ（曲中の開始位置と長さ）を共有する。
  * source: 1 = 既存 preview ファイル / 2 = 自動生成。

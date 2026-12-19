@@ -159,6 +159,7 @@ struct AboutView: View {
             infoRow("ffmpeg", "動画 BGA の自動変換（LGPL v2.1 or later。ライセンス表記はアプリ内に同梱）")
             infoRow("Real-ESRGAN", "BGA の AI アップスケール（realesrgan-ncnn-vulkan）")
             infoRow("Pillow / NumPy", "曲名ロゴの生成（同梱の Python ランタイムで実行）")
+            infoRow("ZIDOEIZO", "BGA が無い譜面への生成映像（Powered by GOT TO BE REAL, ZIDOEIZO）")
         }
     }
 

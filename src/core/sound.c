@@ -54,6 +54,32 @@
 #define VOICE_COUNT 64
 #define BANK_LIMIT_BYTES (64u * 1024u * 1024u)
 
+/* 壊れた/細工された音源ヘッダへの防御（第2回レビュー指摘1）:
+ * サンプルレートは現実的な範囲だけを受け付け、変換後フレーム数に
+ * 上限を置く。rate=1 のような値を通すと、リサンプル後のフレーム数
+ * 計算が int を溢れて小さなバッファへ大量に書くヒープ破壊になる。
+ * 上限 64M フレームは 44.1kHz で約24分で、単一キー音/BGMステムの
+ * 実用範囲を十分に超える（バンク総量上限 64MB とも整合する） */
+#define SND_MIN_RATE 1000
+#define SND_MAX_RATE 384000
+#define SND_MAX_FRAMES (64 * 1024 * 1024)
+
+static int snd_rate_ok(int rate)
+{
+    return rate >= SND_MIN_RATE && rate <= SND_MAX_RATE;
+}
+
+/* src_frames（rate Hz）を SOUND_RATE 換算したフレーム数を求める。
+ * 溢れ・上限超過・不正レートなら 0。結果は int に収まる */
+static int snd_converted_frames(int64_t src_frames, int rate, int *out)
+{
+    if (src_frames < 0 || !snd_rate_ok(rate)) return 0;
+    int64_t oframes = src_frames * SOUND_RATE / rate;
+    if (oframes > SND_MAX_FRAMES) return 0;
+    if (out) *out = (int)oframes;
+    return 1;
+}
+
 /* 絶対量の上限（2026-11-27 本人決定・選択肢A、design.md §32）:
  * 推定総量がこの値を超えるバンクは、その時点の空きメモリに
  * 関わらず分割読み込み（streaming）に倒す。根拠: 2026-11-26 の
@@ -209,7 +235,8 @@ size_t sample_stored_bytes(const Sample *s)
 
 int sample_adpcm_encode(const int16_t *interleaved, int frames, Sample *out)
 {
-    if (!interleaved || frames <= 0 || !out) return 0;
+    if (!interleaved || frames <= 0 || frames > SND_MAX_FRAMES || !out)
+        return 0;
     int blocks = (frames + SAMPLE_ADPCM_BLOCK_FRAMES - 1)
                  / SAMPLE_ADPCM_BLOCK_FRAMES;
     uint8_t *buf = (uint8_t *)calloc((size_t)blocks,
@@ -250,7 +277,8 @@ int sample_adpcm_encode(const int16_t *interleaved, int frames, Sample *out)
 int sample_adpcm_decode_all(const Sample *s, int16_t *out_interleaved)
 {
     if (!s || s->format != SAMPLE_FMT_ADPCM_STEREO || !s->pcm ||
-        !out_interleaved || s->frames <= 0) return 0;
+        !out_interleaved || s->frames <= 0 ||
+        s->frames > SND_MAX_FRAMES) return 0;
     const uint8_t *base = (const uint8_t *)s->pcm;
     int pred[2] = { 0, 0 }, idx[2] = { 0, 0 };
     for (int f = 0; f < s->frames; f++) {
@@ -260,7 +288,9 @@ int sample_adpcm_decode_all(const Sample *s, int16_t *out_interleaved)
         if (i == 0) {
             for (int ch = 0; ch < 2; ch++) {
                 pred[ch] = (int16_t)(b[ch * 4] | (b[ch * 4 + 1] << 8));
-                idx[ch] = b[ch * 4 + 2];
+                /* ヘッダの step_index は外部入力: 89段の表の
+                 * 範囲外を読む前に必ず丸める */
+                idx[ch] = ima_clamp_idx(b[ch * 4 + 2]);
             }
         }
         for (int ch = 0; ch < 2; ch++) {
@@ -298,7 +328,8 @@ int sample_adpcm_decode_all(const Sample *s, int16_t *out_interleaved)
 
 int sample_qoa_encode(const int16_t *interleaved, int frames, Sample *out)
 {
-    if (!interleaved || frames <= 0 || !out) return 0;
+    if (!interleaved || frames <= 0 || frames > SND_MAX_FRAMES || !out)
+        return 0;
     qoa_desc desc;
     memset(&desc, 0, sizeof(desc));
     desc.channels = 2;
@@ -319,7 +350,9 @@ int sample_qoa_encode(const int16_t *interleaved, int frames, Sample *out)
 int sample_qoa_decode_all(const Sample *s, int16_t *out_interleaved)
 {
     if (!s || s->format != SAMPLE_FMT_QOA_STEREO || !s->pcm ||
-        !out_interleaved || s->frames <= 0 || s->data_bytes == 0)
+        !out_interleaved || s->frames <= 0 ||
+        s->frames > SND_MAX_FRAMES || s->data_bytes == 0 ||
+        s->data_bytes > 0x7fffffffu)
         return 0;
     qoa_desc desc;
     memset(&desc, 0, sizeof(desc));
@@ -493,7 +526,7 @@ static void voice_adpcm_frame(Voice *vc, int idx, int16_t lr[2])
             for (int ch = 0; ch < 2; ch++) {
                 vc->ap_pred[ch] = (int16_t)(b[ch * 4] |
                                             (b[ch * 4 + 1] << 8));
-                vc->ap_idx[ch] = b[ch * 4 + 2];
+                vc->ap_idx[ch] = ima_clamp_idx(b[ch * 4 + 2]);
             }
         }
         for (int ch = 0; ch < 2; ch++) {
@@ -556,8 +589,13 @@ typedef struct {
  * FUEKEY_SND_OGG_SLOTS（§30）が設定されている場合だけ、その値
  * （1..OGG_VOICE_HARD_MAX に丸める）に広げる。本番経路では env を
  * 設定しない限り従来と完全同一 */
+/* env キャッシュ（下の3関数）は発音経路と診断経路の両方から
+ * 呼ばれるため、静的状態へのアクセスを直列化する */
+static pthread_mutex_t g_ogg_env_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 static int ogg_voice_limit(void)
 {
+    pthread_mutex_lock(&g_ogg_env_mutex);
     static int limit = OGG_VOICE_MAX;
     static char seen[16] = "\x01";   /* 初回は必ず不一致になる値 */
     const char *env = getenv("FUEKEY_SND_OGG_SLOTS");
@@ -570,7 +608,9 @@ static int ogg_voice_limit(void)
             if (v >= 1 && v <= OGG_VOICE_HARD_MAX) limit = (int)v;
         }
     }
-    return limit;
+    int ret = limit;
+    pthread_mutex_unlock(&g_ogg_env_mutex);
+    return ret;
 }
 
 /* OGG ボイスの集計（検証用。mixer_ogg_stats で読む。§30） */
@@ -614,6 +654,7 @@ static double ogg_now_ms(void)
 /* プール有効判定（製品既定は有効。FUEKEY_SND_OGG_POOL=0 で無効） */
 static int ogg_pool_enabled(void)
 {
+    pthread_mutex_lock(&g_ogg_env_mutex);
     static int enabled = 1;
     static char seen[16] = "\x01";   /* 初回は必ず不一致になる値 */
     const char *env = getenv("FUEKEY_SND_OGG_POOL");
@@ -622,7 +663,9 @@ static int ogg_pool_enabled(void)
         snprintf(seen, sizeof(seen), "%s", cur);
         enabled = strcmp(cur, "0") != 0 ? 1 : 0;
     }
-    return enabled;
+    int ret = enabled;
+    pthread_mutex_unlock(&g_ogg_env_mutex);
+    return ret;
 }
 
 #define OGG_DEC_CACHE_DEFAULT 8   /* デコーダ保持上限の製品既定（§30） */
@@ -630,6 +673,7 @@ static int ogg_pool_enabled(void)
 /* デコーダ保持上限（FUEKEY_SND_OGG_CACHE） */
 static int ogg_dec_cache_limit(void)
 {
+    pthread_mutex_lock(&g_ogg_env_mutex);
     static int limit = OGG_DEC_CACHE_DEFAULT;
     static char seen[16] = "\x01";
     const char *env = getenv("FUEKEY_SND_OGG_CACHE");
@@ -642,15 +686,37 @@ static int ogg_dec_cache_limit(void)
             if (v >= 1 && v <= OGG_VOICE_HARD_MAX) limit = (int)v;
         }
     }
-    return limit;
+    int ret = limit;
+    pthread_mutex_unlock(&g_ogg_env_mutex);
+    return ret;
 }
+
+/* デコーダの開設・閉鎖を voice_lock の外で行うための受け渡し
+ * （第2回レビュー指摘9）: stb_vorbis_open_memory は平均0.5ms・
+ * 最大数msかかり、voice_lock（= SDL オーディオコールバックの
+ * 停止）の中で行うとそのまま音声ヒッチになる。発音側はロック外で
+ * ogg_preopen してからロック内でスロットへ採用（adopt）し、
+ * 追い出された旧デコーダは detached として受け取ってロック外で
+ * 閉じる。プールヒット（seek 再利用、約0.009ms）だけは従来どおり
+ * ロック内で完結する */
+typedef struct {
+    void   *dec;          /* stb_vorbis*（開設済み・未採用） */
+    int16_t *buf;         /* デコード窓の予備（スロットに無ければ採用） */
+    int     channels;
+    double  ratio;
+    int     total_frames;
+} OggPreopen;
 
 #ifdef HAVE_STB_VORBIS
 static OggSlot g_ogg_slots[OGG_VOICE_HARD_MAX];
 
-static void ogg_slot_close(OggSlot *sl)
+/* スロットを空にする。旧デコーダは閉じずに *detached へ渡す
+ * （呼び出し側がロック外で ogg_dec_close する）。窓バッファは
+ * スロットに残して使い回す */
+static void ogg_slot_detach(OggSlot *sl, void **detached)
 {
-    if (sl->dec) stb_vorbis_close(sl->dec);
+    if (sl->dec && detached && !*detached) *detached = sl->dec;
+    else if (sl->dec) stb_vorbis_close(sl->dec);   /* 想定外の二重目 */
     sl->dec = NULL;
     sl->voice = NULL;
     sl->sample = NULL;
@@ -660,49 +726,145 @@ static void ogg_slot_close(OggSlot *sl)
     sl->eof = 0;
 }
 
-/* スロットへデコーダを開く。成功で 1（voice_lock 保持下で呼ぶ） */
-static int ogg_slot_open(OggSlot *sl, Voice *vc, const Sample *s)
+static void ogg_slot_close(OggSlot *sl)
 {
-    if (!sl->buf) {
-        sl->buf = (int16_t *)malloc(sizeof(int16_t) *
-                                    (size_t)OGG_WIN_FRAMES * 2);
-        if (!sl->buf) return 0;
-    }
+    void *detached = NULL;
+    ogg_slot_detach(sl, &detached);
+    if (detached) stb_vorbis_close((stb_vorbis *)detached);
+}
+
+/* ロック外でデコーダを開く。成功で 1。ヘッダの素性（チャンネル・
+ * レート・長さ）はここで検証し、細工された OGG で窓バッファや
+ * フレーム数計算を溢れさせない */
+static int ogg_preopen(const Sample *s, OggPreopen *pre)
+{
+    memset(pre, 0, sizeof(*pre));
+    if (!s || !s->pcm || s->data_bytes == 0 ||
+        s->data_bytes > 0x7fffffffu ||
+        s->src_channels < 1 || s->src_channels > 2 ||
+        !snd_rate_ok(s->src_rate))
+        return 0;
+    pre->buf = (int16_t *)malloc(sizeof(int16_t) *
+                                 (size_t)OGG_WIN_FRAMES * 2);
+    if (!pre->buf) return 0;
     int err = 0;
     double t0 = ogg_now_ms();
     stb_vorbis *dec = stb_vorbis_open_memory(
         (const unsigned char *)s->pcm, (int)s->data_bytes, &err, NULL);
-    if (!dec) return 0;
-    sl->dec = dec;
-    sl->voice = vc;
-    sl->sample = s;
-    sl->channels = s->src_channels == 2 ? 2 : 1;
-    sl->ratio = (double)(s->src_rate > 0 ? s->src_rate : SOUND_RATE)
-                / (double)SOUND_RATE;
-    sl->total_frames = (int)stb_vorbis_stream_length_in_samples(dec);
+    if (!dec) { free(pre->buf); pre->buf = NULL; return 0; }
+    stb_vorbis_info info = stb_vorbis_get_info(dec);
+    unsigned int len = stb_vorbis_stream_length_in_samples(dec);
+    if (info.channels < 1 || info.channels > 2 ||
+        !snd_rate_ok(info.sample_rate) || len == 0 ||
+        len > 0x7fffffffu ||
+        !snd_converted_frames((int64_t)len, info.sample_rate, NULL)) {
+        stb_vorbis_close(dec);
+        free(pre->buf);
+        pre->buf = NULL;
+        return 0;
+    }
+    pre->dec = dec;
+    pre->channels = info.channels;
+    pre->ratio = (double)info.sample_rate / (double)SOUND_RATE;
+    pre->total_frames = (int)len;
     g_ogg_open_calls++;
     g_ogg_open_ms += ogg_now_ms() - t0;
+    return 1;
+}
+
+/* 未採用のまま残った開設済みデコーダと予備バッファを捨てる
+ * （ロック外で呼ぶ） */
+static void ogg_preopen_dispose(OggPreopen *pre)
+{
+    if (pre->dec) stb_vorbis_close((stb_vorbis *)pre->dec);
+    free(pre->buf);
+    memset(pre, 0, sizeof(*pre));
+}
+
+static void ogg_dec_close(void *dec)
+{
+    if (dec) stb_vorbis_close((stb_vorbis *)dec);
+}
+
+/* 開設済みデコーダをスロットへ採用する（voice_lock 保持下）。
+ * pre にデコーダが無ければ -2（ロック外で開設して再試行せよ） */
+static int ogg_slot_adopt(OggSlot *sl, Voice *vc, const Sample *s,
+                          OggPreopen *pre)
+{
+    if (!pre || !pre->dec) return -2;
+    if (!sl->buf) {
+        sl->buf = pre->buf;
+        pre->buf = NULL;
+    }
+    sl->dec = (stb_vorbis *)pre->dec;
+    pre->dec = NULL;
+    sl->voice = vc;
+    sl->sample = s;
+    sl->channels = pre->channels;
+    sl->ratio = pre->ratio;
+    sl->total_frames = pre->total_frames;
     sl->win_start = 0;
     sl->win_len = 0;
     sl->eof = 0;
     return 1;
 }
 
+/* スロット idx が発音中のボイスに使われているか */
+static int ogg_slot_busy_idx(int idx)
+{
+    const OggSlot *sl = &g_ogg_slots[idx];
+    const Voice *o = sl->voice;
+    return sl->dec && o && o->active &&
+           o->format == SAMPLE_FMT_OGG_VORBIS && o->og_slot == idx;
+}
+
+/* プールヒット（開設なしで seek 再利用できるスロット）があるか。
+ * 発音側が「ロック外で先に開設する必要があるか」を決めるための
+ * 予備判定（voice_lock 保持下で呼ぶ）。判定後にボイスが終わっても
+ * ヒットは消えない（アイドル化するだけ）ため、開設の要否は安定する */
+static int ogg_pool_hit_available(const Sample *s)
+{
+    int limit = ogg_voice_limit();
+    int busy = 0;
+    Voice *oldest = NULL;
+    int oi = -1;
+    for (int i = 0; i < OGG_VOICE_HARD_MAX; i++) {
+        OggSlot *sl = &g_ogg_slots[i];
+        if (!sl->dec) continue;
+        if (ogg_slot_busy_idx(i)) {
+            busy++;
+            Voice *o = sl->voice;
+            if (!oldest || o->started < oldest->started) {
+                oldest = o;
+                oi = i;
+            }
+            continue;
+        }
+        if (sl->sample == s) return 1;
+    }
+    /* 満杯で最古を奪う場合、そのスロットが s 用ならヒットになる */
+    if (busy >= limit && oi >= 0 && g_ogg_slots[oi].sample == s)
+        return 1;
+    return 0;
+}
+
 /* vc 用のスロットを確保する。空き/失効スロットを優先し、全て
  * 使用中なら最も古い OGG ボイスを止めて奪う。成功でスロット番号、
- * 失敗で -1（voice_lock 保持下で呼ぶ） */
-static int ogg_slot_acquire(Voice *vc, const Sample *s)
+ * 失敗で -1、開設済みデコーダが要るのに無い場合 -2
+ * （voice_lock 保持下で呼ぶ。旧デコーダは *detached へ） */
+static int ogg_slot_acquire(Voice *vc, const Sample *s,
+                            OggPreopen *pre, void **detached)
 {
+    /* 開設に失敗しているなら、既存スロット・ボイスを壊す前に
+     * 返す（壊れた OGG を叩くたびに無関係な音を失わない） */
+    if (!pre->dec) return -2;
     int limit = ogg_voice_limit();
     for (int i = 0; i < limit; i++) {
         OggSlot *sl = &g_ogg_slots[i];
-        Voice *o = sl->voice;
-        int busy = sl->dec && o && o != vc && o->active &&
-                   o->format == SAMPLE_FMT_OGG_VORBIS &&
-                   o->og_slot == i;
-        if (busy) continue;
-        ogg_slot_close(sl);
-        if (!ogg_slot_open(sl, vc, s)) return -1;
+        if (ogg_slot_busy_idx(i) && sl->voice != vc) continue;
+        ogg_slot_detach(sl, detached);
+        int r = ogg_slot_adopt(sl, vc, s, pre);
+        if (r < 0) return r;
         vc->og_slot = i;
         g_ogg_acquires++;
         return i;
@@ -721,27 +883,22 @@ static int ogg_slot_acquire(Voice *vc, const Sample *s)
     if (!oldest) return -1;
     oldest->active = 0;
     oldest->og_slot = -1;
-    ogg_slot_close(&g_ogg_slots[oi]);
-    if (!ogg_slot_open(&g_ogg_slots[oi], vc, s)) return -1;
+    ogg_slot_detach(&g_ogg_slots[oi], detached);
+    int r = ogg_slot_adopt(&g_ogg_slots[oi], vc, s, pre);
+    if (r < 0) return r;
     vc->og_slot = oi;
     g_ogg_acquires++;
     g_ogg_steals++;
     return oi;
 }
 
-/* スロット idx が発音中のボイスに使われているか */
-static int ogg_slot_busy_idx(int idx)
-{
-    const OggSlot *sl = &g_ogg_slots[idx];
-    const Voice *o = sl->voice;
-    return sl->dec && o && o->active &&
-           o->format == SAMPLE_FMT_OGG_VORBIS && o->og_slot == idx;
-}
-
 /* スロットを vc へ割り当てる。dec が s 用に開かれていれば
  * seek_start で先頭へ戻して再利用し（プールの本筋）、そうでなければ
- * 閉じて開き直す。成功で 1（voice_lock 保持下で呼ぶ） */
-static int ogg_slot_bind(OggSlot *sl, int idx, Voice *vc, const Sample *s)
+ * 開設済みデコーダを採用する。成功で 1、開設が要れば -2
+ * （voice_lock 保持下で呼ぶ。旧デコーダは *detached へ） */
+static int ogg_slot_bind(OggSlot *sl, int idx, Voice *vc,
+                         const Sample *s, OggPreopen *pre,
+                         void **detached)
 {
     if (sl->dec && sl->sample == s) {
         double t0 = ogg_now_ms();
@@ -750,8 +907,9 @@ static int ogg_slot_bind(OggSlot *sl, int idx, Voice *vc, const Sample *s)
         g_ogg_reuse_calls++;
         sl->voice = vc;
     } else {
-        if (sl->dec) { stb_vorbis_close(sl->dec); sl->dec = NULL; }
-        if (!ogg_slot_open(sl, vc, s)) return 0;
+        ogg_slot_detach(sl, detached);
+        int r = ogg_slot_adopt(sl, vc, s, pre);
+        if (r < 0) return r;
     }
     sl->win_start = 0;
     sl->win_len = 0;
@@ -766,8 +924,10 @@ static int ogg_slot_bind(OggSlot *sl, int idx, Voice *vc, const Sample *s)
  * 保持下で呼ぶ）。同時発音数の上限は従来どおり ogg_voice_limit()
  * で、満杯なら最も古いボイスを止める（そのデコーダはキャッシュに
  * 残る）。デコーダの保持上限は ogg_dec_cache_limit() で、アイドルな
- * デコーダだけを LRU で追い出す。成功でスロット番号、失敗で -1 */
-static int ogg_slot_acquire_pooled(Voice *vc, const Sample *s)
+ * デコーダだけを LRU で追い出す。成功でスロット番号、失敗で -1、
+ * 開設済みデコーダが要るのに無い場合 -2 */
+static int ogg_slot_acquire_pooled(Voice *vc, const Sample *s,
+                                   OggPreopen *pre, void **detached)
 {
     int limit = ogg_voice_limit();
     int cap = ogg_dec_cache_limit();
@@ -795,11 +955,18 @@ static int ogg_slot_acquire_pooled(Voice *vc, const Sample *s)
             lru_tick = sl->last_used;
         }
     }
+    /* 開設失敗時は、プールヒット（アイドル、または満杯で奪う
+     * 最古が s 用）でない限り、steal/evict の前に返す */
+    if (!pre->dec && hit < 0 &&
+        !(busy >= limit && oi >= 0 &&
+          g_ogg_slots[oi].sample == s))
+        return -2;
+    int stole = 0;
     if (busy >= limit) {
         if (!oldest) return -1;
         oldest->active = 0;
         oldest->og_slot = -1;
-        g_ogg_steals++;
+        stole = 1;
         /* 奪ったスロットはアイドルになる。s 用なら hit として、
          * そうでなければ LRU 候補として扱い直す */
         if (g_ogg_slots[oi].sample == s) {
@@ -809,27 +976,64 @@ static int ogg_slot_acquire_pooled(Voice *vc, const Sample *s)
             lru_tick = g_ogg_slots[oi].last_used;
         }
     }
-    if (hit >= 0)
-        return ogg_slot_bind(&g_ogg_slots[hit], hit, vc, s) ? hit : -1;
-    if (empty >= 0 && cached < cap)
-        return ogg_slot_bind(&g_ogg_slots[empty], empty, vc, s)
-                   ? empty : -1;
-    if (lru >= 0) {
-        g_ogg_evict_calls++;
-        return ogg_slot_bind(&g_ogg_slots[lru], lru, vc, s) ? lru : -1;
-    }
-    if (empty >= 0)
-        return ogg_slot_bind(&g_ogg_slots[empty], empty, vc, s)
-                   ? empty : -1;
-    return -1;
+    int idx = -1, evict = 0;
+    if (hit >= 0) idx = hit;
+    else if (empty >= 0 && cached < cap) idx = empty;
+    else if (lru >= 0) { idx = lru; evict = 1; }
+    else if (empty >= 0) idx = empty;
+    if (idx < 0) return -1;
+    int r = ogg_slot_bind(&g_ogg_slots[idx], idx, vc, s, pre, detached);
+    if (r < 0) return r;
+    if (stole) g_ogg_steals++;
+    if (evict) g_ogg_evict_calls++;
+    return idx;
 }
 
-/* 全スロットを解放する（mixer_stop_all から。デコーダは保持データ
- * への参照を持つため、サンプル解放より前に必ず閉じる） */
+/* 全スロットを解放する（デコーダは保持データへの参照を持つため、
+ * サンプル解放より前に必ず閉じる） */
 static void ogg_slots_release_all(void)
 {
     for (int i = 0; i < OGG_VOICE_HARD_MAX; i++)
         ogg_slot_close(&g_ogg_slots[i]);
+}
+
+/* 全スロットを空にし、デコーダを detached 配列へ渡す
+ * （voice_lock 保持下。閉鎖はロック外で ogg_dec_close） */
+static int ogg_slots_detach_all(void **detached, int max_detached)
+{
+    int n = 0;
+    for (int i = 0; i < OGG_VOICE_HARD_MAX; i++) {
+        void *d = NULL;
+        ogg_slot_detach(&g_ogg_slots[i], &d);
+        if (d && n < max_detached) detached[n++] = d;
+        else if (d) stb_vorbis_close((stb_vorbis *)d);
+    }
+    return n;
+}
+
+/* サンプル s を参照するアイドルなプールデコーダを無効化する
+ * （voice_lock 保持下）。常駐サンプルを退避・解放する前に必ず
+ * 呼ぶこと: デコーダは圧縮データ（s->pcm）への参照を持ち続け、
+ * 解放後に再利用されると UAF になる。また同じアドレスに別の
+ * サンプルが再配置された場合の誤ヒットも防ぐ（世代番号の代わり）。
+ * 発音中のスロットが s を参照していたら -1（解放してはいけない）。
+ * 成功時は detached へ渡したデコーダ数を返す */
+static int ogg_slots_invalidate_sample(const Sample *s,
+                                       void **detached,
+                                       int max_detached)
+{
+    for (int i = 0; i < OGG_VOICE_HARD_MAX; i++)
+        if (g_ogg_slots[i].sample == s && ogg_slot_busy_idx(i))
+            return -1;
+    int n = 0;
+    for (int i = 0; i < OGG_VOICE_HARD_MAX; i++) {
+        if (g_ogg_slots[i].sample != s) continue;
+        void *d = NULL;
+        ogg_slot_detach(&g_ogg_slots[i], &d);
+        if (d && n < max_detached) detached[n++] = d;
+        else if (d) stb_vorbis_close((stb_vorbis *)d);
+    }
+    return n;
 }
 
 /* フレーム f と f+1 が窓内に入るまでデコードを進める */
@@ -879,20 +1083,27 @@ static void ogg_slot_read(OggSlot *sl, int f, int16_t lr[2])
  * 2026-12-05 の実機 A/B で §47 バイナリの音・動作のぶつ切りが
  * 確定し、高速路とライター小片化の切り分け用に設けた。高速路
  * 自体は selftest でビット完全を実証済み（check_s47_fastpath） */
-static int g_fastpath_override = -1;   /* -1 = env 既定に従う */
+/* override はメイン側から書かれ音声コールバックから読まれるため
+ * アトミックにし、env 既定は pthread_once で一度だけ確定させる
+ * （従来も初回読みで固定されていた） */
+static SDL_atomic_t g_fastpath_override = { -1 };   /* -1 = env 既定 */
 void sound_fastpath_override(int on)
 {
-    g_fastpath_override = on < 0 ? -1 : (on ? 1 : 0);
+    SDL_AtomicSet(&g_fastpath_override, on < 0 ? -1 : (on ? 1 : 0));
+}
+static int g_fastpath_env = 1;
+static void snd_fastpath_env_init(void)
+{
+    const char *e = getenv("FUEKEY_SND_NOFASTPATH");
+    g_fastpath_env = (e && strcmp(e, "1") == 0) ? 0 : 1;
 }
 static int snd_fastpath_enabled(void)
 {
-    if (g_fastpath_override >= 0) return g_fastpath_override;
-    static int cached = -1;
-    if (cached < 0) {
-        const char *e = getenv("FUEKEY_SND_NOFASTPATH");
-        cached = (e && strcmp(e, "1") == 0) ? 0 : 1;
-    }
-    return cached;
+    int ov = SDL_AtomicGet(&g_fastpath_override);
+    if (ov >= 0) return ov;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, snd_fastpath_env_init);
+    return g_fastpath_env;
 }
 
 /* ボイスの OGG フレーム取得: 出力フレーム idx（SOUND_RATE 換算）に
@@ -936,17 +1147,48 @@ static void voice_ogg_rewind(Voice *vc)
     sl->eof = 0;
 }
 #else  /* !HAVE_STB_VORBIS */
-static int ogg_slot_acquire(Voice *vc, const Sample *s)
+static int ogg_preopen(const Sample *s, OggPreopen *pre)
 {
-    (void)vc; (void)s;
+    (void)s;
+    memset(pre, 0, sizeof(*pre));
+    return 0;
+}
+static void ogg_preopen_dispose(OggPreopen *pre)
+{
+    free(pre->buf);
+    memset(pre, 0, sizeof(*pre));
+}
+static void ogg_dec_close(void *dec) { (void)dec; }
+static int ogg_pool_hit_available(const Sample *s)
+{
+    (void)s;
+    return 0;
+}
+static int ogg_slot_acquire(Voice *vc, const Sample *s,
+                            OggPreopen *pre, void **detached)
+{
+    (void)vc; (void)s; (void)pre; (void)detached;
     return -1;
 }
-static int ogg_slot_acquire_pooled(Voice *vc, const Sample *s)
+static int ogg_slot_acquire_pooled(Voice *vc, const Sample *s,
+                                   OggPreopen *pre, void **detached)
 {
-    (void)vc; (void)s;
+    (void)vc; (void)s; (void)pre; (void)detached;
     return -1;
 }
 static void ogg_slots_release_all(void) {}
+static int ogg_slots_detach_all(void **detached, int max_detached)
+{
+    (void)detached; (void)max_detached;
+    return 0;
+}
+static int ogg_slots_invalidate_sample(const Sample *s,
+                                       void **detached,
+                                       int max_detached)
+{
+    (void)s; (void)detached; (void)max_detached;
+    return 0;
+}
 static void voice_ogg_frame(Voice *vc, int idx, float *out_l, float *out_r)
 {
     (void)vc; (void)idx;
@@ -963,14 +1205,30 @@ int sample_ogg_decode_all(const Sample *s, int16_t *out_interleaved)
 {
 #ifdef HAVE_STB_VORBIS
     if (!s || s->format != SAMPLE_FMT_OGG_VORBIS || !s->pcm ||
-        !out_interleaved || s->frames <= 0 || s->data_bytes == 0)
+        !out_interleaved || s->frames <= 0 ||
+        s->frames > SND_MAX_FRAMES || s->data_bytes == 0 ||
+        s->data_bytes > 0x7fffffffu ||
+        s->src_channels < 1 || s->src_channels > 2 ||
+        !snd_rate_ok(s->src_rate))
         return 0;
     int err = 0;
     stb_vorbis *dec = stb_vorbis_open_memory(
         (const unsigned char *)s->pcm, (int)s->data_bytes, &err, NULL);
     if (!dec) return 0;
-    int channels = s->src_channels == 2 ? 2 : 1;
-    int total = (int)stb_vorbis_stream_length_in_samples(dec);
+    stb_vorbis_info info = stb_vorbis_get_info(dec);
+    if (info.channels < 1 || info.channels > 2 ||
+        !snd_rate_ok(info.sample_rate)) {
+        stb_vorbis_close(dec);
+        return 0;
+    }
+    int channels = info.channels;
+    unsigned int ulen = stb_vorbis_stream_length_in_samples(dec);
+    if (ulen == 0 || ulen > 0x7fffffffu ||
+        !snd_converted_frames((int64_t)ulen, info.sample_rate, NULL)) {
+        stb_vorbis_close(dec);
+        return 0;
+    }
+    int total = (int)ulen;
     if (total <= 0) { stb_vorbis_close(dec); return 0; }
     int16_t *raw = (int16_t *)malloc(sizeof(int16_t) * (size_t)total *
                                      (size_t)channels);
@@ -985,7 +1243,7 @@ int sample_ogg_decode_all(const Sample *s, int16_t *out_interleaved)
     }
     stb_vorbis_close(dec);
     if (got <= 0) { free(raw); return 0; }
-    int rate = s->src_rate > 0 ? s->src_rate : SOUND_RATE;
+    int rate = info.sample_rate;
     for (int i = 0; i < s->frames; i++) {
         double sp = (double)i * rate / SOUND_RATE;
         int idx = (int)sp;
@@ -1041,10 +1299,18 @@ static void *g_mix_tap_ud = NULL;
 static float *g_tap_raw = NULL;
 static int g_tap_raw_cap = 0;
 
+/* voice_lock の実体は後方（デバイス管理の節）。タップの付け外しは
+ * 音声コールバック（mixer_render のタップ読み）と競合するため、
+ * 同じロックで直列化する */
+static void voice_lock(void);
+static void voice_unlock(void);
+
 void sound_mix_tap_set(MixTapFn fn, void *ud)
 {
+    voice_lock();
     g_mix_tap = fn;
     g_mix_tap_ud = ud;
+    voice_unlock();
 }
 
 /* マスター段（ラウンドK で再設計。経緯はラウンドJ 分と合わせて読む）。
@@ -1143,6 +1409,26 @@ static uint64_t g_voice_seq = 0;
 static SDL_AudioSpec g_dev_have;
 static float *g_cb_scratch = NULL;   /* コールバック用ミキサー出力バッファ */
 static int g_cb_scratch_cap = 0;
+/* 非44.1kHzデバイス向けリサンプルの位相・持ち越し状態
+ * （第2回レビュー指摘2）。従来はコールバックごとに
+ * mix_frames = floor(dev_frames * 44100 / freq) と端数を切り捨て
+ * ていたため、48kHz・1024samples では毎回0.8フレーム分マスター
+ * クロックが遅れ、約0.085%（2分で約102ms）累積ドリフトした
+ * （128samples では約0.51%、2分で約600ms）。現在は小数位相
+ * g_cb_phase と、描画済みだが未消費の末尾フレーム（最大2）を
+ * 次のコールバックへ持ち越すことで、平均レートを厳密に一致させ
+ * ドリフトを有界（数フレーム以内）に保つ。デバイスを開く/閉じる
+ * たびにリセットする */
+static double g_cb_phase = 0.0;      /* 次デバイスフレームのソース位置
+                                        （持ち越し先頭からの相対） */
+static float  g_cb_carry[4 * 2];     /* 描画済み未消費フレーム（ステレオ） */
+static int    g_cb_carry_len = 0;    /* そのフレーム数 (0..2) */
+
+static void cb_resample_reset(void)
+{
+    g_cb_phase = 0.0;
+    g_cb_carry_len = 0;
+}
 /* 実機切り分け用: SDL コールバックが実際に呼ばれた回数と、その
  * フレーム数（デバイス形式換算）。bank_free の stats 行で
  * peak_in/peak_out と合わせて出す。「ミキサーは非無音を描いているのに
@@ -1389,12 +1675,13 @@ static void cb_put_sample(Uint8 *p, SDL_AudioFormat fmt, float v)
  * (L+R)/2 にダウンミックス、3ch 以上は L/R＋残りへ平均を出す */
 static void convert_mix_to_dev(const float *mix, int mix_frames,
                                Uint8 *out, int dev_frames,
-                               int freq, SDL_AudioFormat format, int channels)
+                               int freq, SDL_AudioFormat format,
+                               int channels, double phase)
 {
     int bytes_per_sample = SDL_AUDIO_BITSIZE(format) / 8;
     int frame_size = bytes_per_sample * channels;
     for (int i = 0; i < dev_frames; i++) {
-        double src = (double)i * SOUND_RATE / freq;
+        double src = phase + (double)i * SOUND_RATE / freq;
         int idx = (int)src;
         double fr = src - idx;
         int i0 = idx < mix_frames ? idx : mix_frames - 1;
@@ -1439,10 +1726,23 @@ static void audio_callback(void *userdata, Uint8 *stream, int len)
     }
 
     /* デバイスのフレーム数に対応するミキサーフレーム数（SOUND_RATE
-     * 換算）。マスタークロックは mixer_render がこの分だけ進める。
+     * 換算）。位相アキュムレータ方式（g_cb_phase のコメント参照）:
+     * 今回必要なソースフレームは、最後のデバイスフレームの補間に
+     * 要る分まで描画し、未消費の末尾は次回へ持ち越す。マスター
+     * クロックは mixer_render が描画分だけ進めるため、持ち越し分
+     * だけ最大2フレーム先行するが累積はしない。
      * スクラッチはインターリーブステレオ（フレームあたり 2 float） */
-    int mix_frames = (int)((int64_t)dev_frames * SOUND_RATE / g_dev_have.freq);
-    if (mix_frames < 1) mix_frames = 1;
+    const double ratio = (double)SOUND_RATE / (double)g_dev_have.freq;
+    int mix_frames;
+    double phase = 0.0;
+    if (g_dev_have.freq == SOUND_RATE) {
+        /* 同レート（形式/チャンネルだけ違う）: 従来どおり1対1 */
+        mix_frames = dev_frames;
+        cb_resample_reset();
+    } else {
+        phase = g_cb_phase;
+        mix_frames = (int)(phase + (double)(dev_frames - 1) * ratio) + 2;
+    }
     if (mix_frames * 2 > g_cb_scratch_cap) {
         float *nb = realloc(g_cb_scratch,
                             sizeof(float) * (size_t)mix_frames * 2);
@@ -1450,10 +1750,34 @@ static void audio_callback(void *userdata, Uint8 *stream, int len)
         g_cb_scratch = nb;
         g_cb_scratch_cap = mix_frames * 2;
     }
-    mixer_render(g_cb_scratch, mix_frames);
+    int carry = g_dev_have.freq == SOUND_RATE ? 0 : g_cb_carry_len;
+    if (carry > mix_frames) carry = mix_frames;
+    if (carry > 0)
+        memcpy(g_cb_scratch, g_cb_carry,
+               sizeof(float) * (size_t)carry * 2);
+    if (mix_frames > carry)
+        mixer_render(g_cb_scratch + (size_t)carry * 2,
+                     mix_frames - carry);
     convert_mix_to_dev(g_cb_scratch, mix_frames, stream, dev_frames,
                        g_dev_have.freq, g_dev_have.format,
-                       g_dev_have.channels);
+                       g_dev_have.channels, phase);
+    if (g_dev_have.freq != SOUND_RATE) {
+        /* 消費位置の整数部までを捨て、残りを次回へ持ち越す。
+         * ratio > 1（低レートデバイス）では描画分を全て消費して
+         * 位相だけが1以上に残る場合がある（次回その分だけ先の
+         * フレームから描画する） */
+        double end = phase + (double)dev_frames * ratio;
+        int consumed = (int)end;
+        if (consumed > mix_frames) consumed = mix_frames;
+        int leftover = mix_frames - consumed;
+        if (leftover > 4) leftover = 4;   /* 理論上は最大2 */
+        if (leftover > 0)
+            memcpy(g_cb_carry,
+                   g_cb_scratch + (size_t)(mix_frames - leftover) * 2,
+                   sizeof(float) * (size_t)leftover * 2);
+        g_cb_carry_len = leftover;
+        g_cb_phase = end - (double)consumed;
+    }
 }
 
 /* オーディオを開く試行を1回分行う。成功したら g_dev を設定して 1。
@@ -1490,13 +1814,14 @@ static int sound_try_open_spec(const char *tag, const char *devname,
         return 0;
     }
     g_dev_have = have;
+    cb_resample_reset();   /* 新しいデバイスでは位相を持ち越さない */
     /* コールバック用スクラッチを確保しておく（コールバック内での
      * 確保を避ける。mix_frames は dev frames の SOUND_RATE 換算で、
      * スクラッチはインターリーブステレオ分＝2倍の float 数） */
     {
         int need = have.freq > 0
                  ? (int)((int64_t)have.samples * SOUND_RATE / have.freq
-                         + 64) * 2
+                         + 256) * 2
                  : 0;
         if (need > g_cb_scratch_cap) {
             float *nb = realloc(g_cb_scratch, sizeof(float) * (size_t)need);
@@ -1574,6 +1899,7 @@ int sound_init(void)
 
 void sound_init_manual(void)
 {
+    cb_resample_reset();
     ogg_slots_release_all();
     memset(g_voices, 0, sizeof(g_voices));
     g_clock_frames = 0;
@@ -1613,6 +1939,7 @@ void sound_shutdown(void)
         SDL_CloseAudioDevice(g_dev);
         g_dev = 0;
     }
+    cb_resample_reset();
     ogg_slots_release_all();
     memset(g_voices, 0, sizeof(g_voices));
     g_clock_frames = 0;
@@ -1624,6 +1951,7 @@ void sound_force_manual(void)
         SDL_CloseAudioDevice(g_dev);
         g_dev = 0;
     }
+    cb_resample_reset();
     g_manual = 1;
     SDL_Log("sound: audio device disabled - manual clock mode");
 }
@@ -1701,6 +2029,10 @@ static void voice_unlock(void)
     if (g_dev) SDL_UnlockAudioDevice(g_dev);
 }
 
+/* fail_reason はストリーミング時にワーカースレッドが書くため、
+ * 読み出しは rt ミューテックス経由にする（実体は分割読み込みの節） */
+static int snd_fail_reason_get(const SoundBank *bank, int id);
+
 static void mixer_play_impl(const SoundBank *bank, int wav_id, float gain,
                             double offset_ms, int cont, double end_ms)
 {
@@ -1713,11 +2045,40 @@ static void mixer_play_impl(const SoundBank *bank, int wav_id, float gain,
          * （BGA の layer_miss 相当）。恒久的に不在の定義
          * （fail_reason が立っている）は数えない */
         if (bank->streaming &&
-            bank->fail_reason[wav_id] == BANK_FAIL_NONE)
+            snd_fail_reason_get(bank, wav_id) == BANK_FAIL_NONE)
             g_snd_stream_miss++;
         return;
     }
+    /* OGG 形式は、プールヒットでない限りデコーダ開設が要る。
+     * 開設は voice_lock の外で済ませる（ロック内開設は音声
+     * コールバックを数ms止めるヒッチになる。指摘9）。開設中も
+     * 旧ボイスは鳴り続け、リトリガー停止はロック取得後に行う */
+    OggPreopen pre;
+    memset(&pre, 0, sizeof(pre));
+    int pre_tried = 0;
+    if (s->format == SAMPLE_FMT_OGG_VORBIS) {
+        int need_open = 1;
+        if (ogg_pool_enabled()) {
+            voice_lock();
+            need_open = !ogg_pool_hit_available(s);
+            voice_unlock();
+        }
+        if (need_open) {
+            pre_tried = 1;
+            ogg_preopen(s, &pre);   /* 失敗時は pre.dec == NULL */
+        }
+    }
+    void *detached = NULL;
     voice_lock();
+    /* ロック取得までの間に退避等でサンプルが外れていたら鳴らさない */
+    if (!s->pcm || s->frames <= 0) {
+        voice_unlock();
+        ogg_preopen_dispose(&pre);
+        if (bank->streaming &&
+            snd_fail_reason_get(bank, wav_id) == BANK_FAIL_NONE)
+            g_snd_stream_miss++;
+        return;
+    }
     /* bmson の継続ノート（c=true）: スライス境界（end_ms）が無い
      * 場合のみ、同じ音が再生中なら再スタートしない（2026-12-06 の
      * 暫定仕様）。境界がある場合はスライス単位で鳴らし分けるのが
@@ -1739,6 +2100,7 @@ static void mixer_play_impl(const SoundBank *bank, int wav_id, float gain,
                 old->pos > off_frames + 1.0 &&
                 (old->end_pos < 0.0 || old->end_pos > off_frames + 1.0)) {
                 voice_unlock();
+                ogg_preopen_dispose(&pre);
                 return;
             }
         }
@@ -1767,7 +2129,14 @@ static void mixer_play_impl(const SoundBank *bank, int wav_id, float gain,
      * BMS（offset_ms=0）では従来どおり先頭から */
     vc->pos = offset_ms > 0.0 ? offset_ms * (double)SOUND_RATE / 1000.0
                               : 0.0;
-    if (vc->pos >= (double)vc->frames) { voice_unlock(); return; }
+    if (vc->pos >= (double)vc->frames) {
+        /* 開始位置が末尾以遠: ボイスを active のまま残すと
+         * ゾンビボイスとして枠と集計を汚すため必ず止める */
+        vc->active = 0;
+        voice_unlock();
+        ogg_preopen_dispose(&pre);
+        return;
+    }
     /* スライス終了位置（ファイル内 ms → フレーム）。開始位置より
      * 後ろでなければ無効として末尾まで鳴らす */
     if (end_ms > offset_ms) {
@@ -1780,13 +2149,36 @@ static void mixer_play_impl(const SoundBank *bank, int wav_id, float gain,
     /* OGG 形式はデコーダスロットを確保できなければ鳴らさない
      * （§29: 上限超過時は acquire 側で最も古い OGG ボイスを
      * 止めて枠を空ける） */
-    if (vc->format == SAMPLE_FMT_OGG_VORBIS &&
-        (ogg_pool_enabled() ? ogg_slot_acquire_pooled(vc, s)
-                            : ogg_slot_acquire(vc, s)) < 0) {
-        vc->active = 0;
-        g_ogg_drops++;
+    if (vc->format == SAMPLE_FMT_OGG_VORBIS) {
+        int r = ogg_pool_enabled()
+              ? ogg_slot_acquire_pooled(vc, s, &pre, &detached)
+              : ogg_slot_acquire(vc, s, &pre, &detached);
+        if (r == -2 && !pre_tried) {
+            /* 予備判定後に状況が変わって開設が要るようになった
+             * 場合の保険: ボイスを止めたままロックを外し、開設
+             * してから確保し直す（開設をロック内で行わない） */
+            vc->active = 0;
+            voice_unlock();
+            ogg_dec_close(detached);
+            detached = NULL;
+            pre_tried = 1;
+            ogg_preopen(s, &pre);
+            voice_lock();
+            r = ogg_pool_enabled()
+              ? ogg_slot_acquire_pooled(vc, s, &pre, &detached)
+              : ogg_slot_acquire(vc, s, &pre, &detached);
+            if (r >= 0) vc->active = 1;
+        }
+        if (r < 0) {
+            vc->active = 0;
+            vc->og_slot = -1;
+            g_ogg_drops++;
+        }
     }
     voice_unlock();
+    /* 追い出された旧デコーダの閉鎖と、未採用の開設分はロック外で */
+    ogg_dec_close(detached);
+    ogg_preopen_dispose(&pre);
 }
 
 void mixer_play(const SoundBank *bank, int wav_id, float gain)
@@ -1961,13 +2353,16 @@ int menubgm_playing(void)
 
 void mixer_stop_all(void)
 {
+    void *detached[OGG_VOICE_HARD_MAX];
     voice_lock();
     /* OGG デコーダはサンプルの保持データへの参照を持つため、
-     * ボイスを消すのと一緒に必ず閉じる（bank_free がサンプルを
-     * 解放する前に mixer_stop_all を呼ぶ既存順序と合わせる） */
-    ogg_slots_release_all();
+     * ボイスを消すのと一緒に必ず外す（bank_free がサンプルを
+     * 解放する前に mixer_stop_all を呼ぶ既存順序と合わせる）。
+     * 閉鎖自体はロック外で行い、コールバックを止めない */
+    int n = ogg_slots_detach_all(detached, OGG_VOICE_HARD_MAX);
     memset(g_voices, 0, sizeof(g_voices));
     voice_unlock();
+    for (int i = 0; i < n; i++) ogg_dec_close(detached[i]);
 }
 
 int mixer_active_voices(void)
@@ -2063,9 +2458,25 @@ int mixer_overlap_voices(void)
 /* デコード共通: 任意レート/チャンネルの float PCM を 44100/mono へ     */
 /* ------------------------------------------------------------------ */
 
+/* float サンプル（-1..1 想定）を int16 へ。NaN/Inf/巨大値を含む
+ * 壊れた float WAV で lrint が未定義動作にならないよう先に丸める */
+static int16_t snd_f2i16(double v)
+{
+    if (v != v) return 0;   /* NaN */
+    if (!(v >= -1.0)) v = v < 0.0 ? -1.0 : 1.0;
+    if (v > 32767.0 / 32768.0) v = 32767.0 / 32768.0;
+    return (int16_t)lrint(v * 32768.0);
+}
+
 static int decode_resample(const float *in, int frames, int channels, int rate,
                            Sample *out, int keep_stereo)
 {
+    /* 壊れたヘッダ防御: レート・チャンネル・変換後フレーム数を
+     * ここで一括検証する（呼び出し側の検証漏れでも溢れない） */
+    int converted = 0;
+    if (!in || !out || frames < 0 || channels < 1 || channels > 2 ||
+        !snd_converted_frames(frames, rate, &converted))
+        return 0;
     /* ステレオ保持（§29）: keep_stereo かつソースが 2ch のときは
      * ダウンミックスせず、チャンネルごとにリサンプルして
      * int16 インターリーブで格納する（形式2） */
@@ -2074,7 +2485,7 @@ static int decode_resample(const float *in, int frames, int channels, int rate,
         int fframes = frames;
         float *opcm = NULL;
         if (rate != SOUND_RATE) {
-            int oframes = (int)((int64_t)frames * SOUND_RATE / rate);
+            int oframes = converted;
             opcm = malloc(sizeof(float) *
                           (size_t)(oframes > 0 ? oframes : 1) * 2);
             if (!opcm) return 0;
@@ -2096,12 +2507,8 @@ static int decode_resample(const float *in, int frames, int channels, int rate,
         int16_t *ibuf = malloc(sizeof(int16_t) *
                                (size_t)(fframes > 0 ? fframes : 1) * 2);
         if (!ibuf) { free(opcm); return 0; }
-        for (int i = 0; i < fframes * 2; i++) {
-            long v = lrint((double)fbuf[i] * 32768.0);
-            if (v > 32767) v = 32767;
-            if (v < -32768) v = -32768;
-            ibuf[i] = (int16_t)v;
-        }
+        for (size_t i = 0; i < (size_t)fframes * 2; i++)
+            ibuf[i] = snd_f2i16(fbuf[i]);
         free(opcm);
         out->pcm = ibuf;
         out->frames = fframes;
@@ -2121,7 +2528,7 @@ static int decode_resample(const float *in, int frames, int channels, int rate,
     int fframes = frames;
     float *opcm = NULL;
     if (rate != SOUND_RATE && frames != 0) {
-        int oframes = (int)((int64_t)frames * SOUND_RATE / rate);
+        int oframes = converted;
         opcm = malloc(sizeof(float) * (size_t)(oframes > 0 ? oframes : 1));
         if (!opcm) { free(mono); return 0; }
         for (int i = 0; i < oframes; i++) {
@@ -2142,12 +2549,8 @@ static int decode_resample(const float *in, int frames, int channels, int rate,
     int16_t *ibuf = malloc(sizeof(int16_t) *
                            (size_t)(fframes > 0 ? fframes : 1));
     if (!ibuf) { free(opcm); free(mono); return 0; }
-    for (int i = 0; i < fframes; i++) {
-        long v = lrint((double)fbuf[i] * 32768.0);
-        if (v > 32767) v = 32767;
-        if (v < -32768) v = -32768;
-        ibuf[i] = (int16_t)v;
-    }
+    for (int i = 0; i < fframes; i++)
+        ibuf[i] = snd_f2i16(fbuf[i]);
     free(opcm);
     free(mono);
     out->pcm = ibuf;
@@ -2220,19 +2623,26 @@ static int load_wav_file(const char *path, Sample *out, int *reason,
         if (!data || !fmt_seen || data_len == 0) {
             rsn = BANK_FAIL_FORMAT;
         } else if ((format != 1 && format != 3) ||
-                   channels < 1 || channels > 2 || rate <= 0 ||
+                   channels < 1 || channels > 2 || !snd_rate_ok(rate) ||
                    (format == 1 && bits != 8 && bits != 16 &&
                     bits != 24 && bits != 32) ||
                    (format == 3 && bits != 32)) {
             rsn = BANK_FAIL_UNSUPPORTED;
         } else {
             int bytes_per_sample = bits / 8;
-            int frames = (int)(data_len / (uint32_t)(bytes_per_sample * channels));
+            int64_t frames64 = (int64_t)(data_len /
+                (uint32_t)(bytes_per_sample * channels));
+            /* 変換後上限を超えるものは確保前に弾く（rate が小さい
+             * 細工 WAV で巨大確保・溢れを起こさない） */
+            int frames = frames64 <= 0x7fffffffLL &&
+                         snd_converted_frames(frames64, rate, NULL)
+                       ? (int)frames64 : 0;
             float *pcm = (frames > 0)
                 ? malloc(sizeof(float) * (size_t)frames * (size_t)channels)
                 : NULL;
             if (pcm) {
-                for (int i = 0; i < frames * channels; i++) {
+                for (size_t i = 0; i < (size_t)frames * (size_t)channels;
+                     i++) {
                     const unsigned char *s = data + (size_t)i * bytes_per_sample;
                     double v = 0.0;
                     if (format == 3) {          /* bits == 32 のみ到達 */
@@ -2275,16 +2685,36 @@ static int load_ogg_file(const char *path, Sample *out, int *reason,
     FILE *probe = fopen(path, "rb");
     if (!probe) { if (reason) *reason = BANK_FAIL_OPEN; return 0; }
     fclose(probe);
+    /* デコード前にヘッダを検証する: 細工された長さ/レートで
+     * stb_vorbis 側に巨大確保をさせたり、変換で溢れさせたりしない */
+    {
+        stb_vorbis *v = stb_vorbis_open_filename(path, NULL, NULL);
+        if (!v) { if (reason) *reason = BANK_FAIL_DECODE; return 0; }
+        stb_vorbis_info info = stb_vorbis_get_info(v);
+        unsigned int len = stb_vorbis_stream_length_in_samples(v);
+        stb_vorbis_close(v);
+        if (info.channels < 1 || info.channels > 2 ||
+            !snd_rate_ok(info.sample_rate) || len == 0 ||
+            len > 0x7fffffffu ||
+            !snd_converted_frames((int64_t)len, info.sample_rate,
+                                  NULL)) {
+            if (reason) *reason = BANK_FAIL_DECODE;
+            return 0;
+        }
+    }
     int channels = 0, rate = 0;
     short *pcm16 = NULL;
     int frames = stb_vorbis_decode_filename(path, &channels, &rate, &pcm16);
-    if (frames <= 0 || !pcm16) {
+    if (frames <= 0 || !pcm16 || channels < 1 || channels > 2 ||
+        !snd_rate_ok(rate) ||
+        !snd_converted_frames(frames, rate, NULL)) {
+        free(pcm16);
         if (reason) *reason = BANK_FAIL_DECODE;
         return 0;
     }
     float *pcm = malloc(sizeof(float) * (size_t)frames * (size_t)channels);
     if (!pcm) { free(pcm16); if (reason) *reason = BANK_FAIL_DECODE; return 0; }
-    for (int i = 0; i < frames * channels; i++)
+    for (size_t i = 0; i < (size_t)frames * (size_t)channels; i++)
         pcm[i] = pcm16[i] / 32768.0f;
     free(pcm16);
     int ok = decode_resample(pcm, frames, channels, rate, out, keep_stereo);
@@ -2341,11 +2771,18 @@ static int i16cv_init(I16Cv *c, int src_ch, int src_rate, int keep_stereo,
                       long total_src_frames)
 {
     memset(c, 0, sizeof(*c));
+    if (src_ch < 1 || src_ch > 2 || !snd_rate_ok(src_rate) ||
+        total_src_frames <= 0)
+        return 0;
     c->out_ch = (keep_stereo && src_ch == 2) ? 2 : 1;
-    if (src_rate <= 0) src_rate = SOUND_RATE;
     c->step = (double)src_rate / (double)SOUND_RATE;
-    long oframes = (long)((double)total_src_frames * (double)SOUND_RATE /
-                          (double)src_rate + 0.5);
+    /* 変換後フレーム数の上限（ヘッダ申告の長さが巨大な細工
+     * ファイルで確保量が暴走しないように） */
+    int64_t oframes64 = (int64_t)((double)total_src_frames *
+                                  (double)SOUND_RATE /
+                                  (double)src_rate + 0.5);
+    if (oframes64 > SND_MAX_FRAMES) return 0;
+    long oframes = (long)oframes64;
     if (oframes < 1) oframes = 1;
     c->out = (int16_t *)malloc(sizeof(int16_t) * (size_t)oframes *
                                (size_t)c->out_ch);
@@ -2362,6 +2799,12 @@ static void i16cv_feed(I16Cv *c, const int16_t *blk, long nframes,
 {
     long avail_end = c->base + nframes;   /* このブロックで届く末尾 */
     while (c->out_len < c->out_cap) {
+        /* flush 時、実際に届いたソース範囲（base）を超えた出力は
+         * 作らない。途中切断された OGG ではヘッダ申告の総長まで
+         * 末尾サンプルを敷き詰めることになり、定数値＝DCオフセット
+         * の長い無音もどきが生成されてしまうため、実デコード分で
+         * 打ち切る */
+        if (flush && c->pos >= (double)c->base) break;
         double p = c->pos;
         long i0 = (long)p;
         double fr = p - (double)i0;
@@ -2439,7 +2882,7 @@ static int load_ogg_fast(const char *path, Sample *out, int keep_stereo)
     if (!v) return -1;
     stb_vorbis_info info = stb_vorbis_get_info(v);
     if (info.channels < 1 || info.channels > 2 ||
-        info.sample_rate < 4000 || info.sample_rate > 192000) {
+        !snd_rate_ok(info.sample_rate)) {
         stb_vorbis_close(v);
         return -1;
     }
@@ -2483,6 +2926,9 @@ static int load_wav_fast(const char *path, Sample *out, int keep_stereo)
 {
     FILE *fp = fopen(path, "rb");
     if (!fp) return -1;
+    fseek(fp, 0, SEEK_END);
+    long fsize = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
     unsigned char hdr[12];
     if (fread(hdr, 1, 12, fp) != 12 ||
         memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0) {
@@ -2514,6 +2960,13 @@ static int load_wav_fast(const char *path, Sample *out, int keep_stereo)
         } else if (memcmp(chdr, "data", 4) == 0) {
             data_off = body;
             data_len = csize;
+            /* data チャンクの申告長が実ファイルを超えていたら
+             * 実サイズへ丸める（途中切断 WAV を高速経路で読める
+             * ようにし、申告長基準の巨大確保も防ぐ） */
+            if (fsize > body && (int64_t)data_len > (int64_t)(fsize - body))
+                data_len = (uint32_t)(fsize - body);
+            else if (fsize <= body)
+                data_len = 0;
             break;
         } else {
             if (fseek(fp, (long)csize + (long)(csize & 1), SEEK_CUR) != 0)
@@ -2521,7 +2974,7 @@ static int load_wav_fast(const char *path, Sample *out, int keep_stereo)
         }
     }
     if (!fmt_seen || data_off < 0 || format != 1 || bits != 16 ||
-        channels < 1 || channels > 2 || rate < 4000 || rate > 192000) {
+        channels < 1 || channels > 2 || !snd_rate_ok(rate)) {
         fclose(fp);
         return -1;
     }
@@ -2589,31 +3042,47 @@ static int snd_qoacache_enabled(void)
     return !(e && e[0] == '0');
 }
 
+/* キャッシュ基底パスとディレクトリ作成は、メイン側の同期読みと
+ * ワーカーの並行読み/書きの両方から呼ばれる。従来は完了前に
+ * フラグを立てていたため、競合した側が未初期化（空）のパスを
+ * 使う恐れがあった。pthread_once で初期化完了まで待たせる */
+static char qc_base[1200];
+static void snd_qoacache_base_init(void)
+{
+    char *base = SDL_GetBasePath();
+    if (base) {
+        snprintf(qc_base, sizeof(qc_base), "%sqoacache", base);
+        SDL_free(base);
+    } else {
+        snprintf(qc_base, sizeof(qc_base), "qoacache");
+    }
+}
+
 static const char *snd_qoacache_base(void)
 {
-    static char qc_base[1200];
-    static int qc_done = 0;
     const char *env = getenv("FUEKEY_QOACACHE_DIR");
     if (env && env[0]) return env;
-    if (!qc_done) {
-        qc_done = 1;
-        char *base = SDL_GetBasePath();
-        if (base) {
-            snprintf(qc_base, sizeof(qc_base), "%sqoacache", base);
-            SDL_free(base);
-        } else {
-            snprintf(qc_base, sizeof(qc_base), "qoacache");
-        }
-    }
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, snd_qoacache_base_init);
     return qc_base;
+}
+
+static void snd_qoacache_ensure_dir_init(void)
+{
+    mkdir(snd_qoacache_base(), 0777);
 }
 
 static void snd_qoacache_ensure_dir(void)
 {
-    static int done = 0;
-    if (done) return;
-    done = 1;
-    mkdir(snd_qoacache_base(), 0777);
+    /* env 指定時は基底が変わり得るため once にせず毎回 mkdir する
+     * （既存ディレクトリへの mkdir は EEXIST で無害） */
+    const char *env = getenv("FUEKEY_QOACACHE_DIR");
+    if (env && env[0]) {
+        mkdir(env, 0777);
+        return;
+    }
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, snd_qoacache_ensure_dir_init);
 }
 
 /* 定義パスから実ファイルのパスを引く（CI 解決＋拡張子差し替え。
@@ -2684,6 +3153,32 @@ static void snd_qoacache_path(const char *actual, char *out,
              (unsigned long long)h);
 }
 
+/* QOA データ列の構造検証: ファイルヘッダ（magic＋総サンプル数）と
+ * 各フレームヘッダ（チャンネル数・レート・フレーム長・フレーム
+ * バイト数）が、申告 frames から決まる配置と一致するかを見る。
+ * ボイス側デコーダは固定オフセットで読むため、ここを通れば
+ * 読み出しは必ずバッファ内に収まる */
+static int snd_qoa_data_valid(const uint8_t *buf, uint32_t frames)
+{
+    if (qoa_rd64(buf) != (((uint64_t)QOA_MAGIC << 32) | frames))
+        return 0;
+    uint32_t remain = frames;
+    const uint8_t *fp = buf + 8;
+    while (remain > 0) {
+        uint32_t flen = remain > QOA_FRAME_LEN ? QOA_FRAME_LEN : remain;
+        uint32_t slices = (flen + QOA_SLICE_LEN - 1) / QOA_SLICE_LEN;
+        uint32_t fbytes = 8 + 2 * 16 + slices * 2 * 8;
+        uint64_t want = ((uint64_t)2 << 56)
+                      | ((uint64_t)SOUND_RATE << 32)
+                      | ((uint64_t)flen << 16)
+                      | (uint64_t)fbytes;
+        if (qoa_rd64(fp) != want) return 0;
+        fp += fbytes;
+        remain -= flen;
+    }
+    return 1;
+}
+
 /* キャッシュがあれば Sample（形式4）として読み込む。検証に失敗
  * したら 0（通常デコードへ）。actual は snd_resolve_actual 済み */
 static int snd_qoacache_read(const char *actual, Sample *out)
@@ -2696,19 +3191,31 @@ static int snd_qoacache_read(const char *actual, Sample *out)
     if (!fp) return 0;
     QoaCacheHdr hdr;
     int ok = 0;
+    /* frames/data_bytes は改変され得る外部入力: 上限と、QOA の
+     * 構造から決まる正確なバイト数との一致を検証する。frames が
+     * 実データより大きいと、再生時にバッファ外を読む */
+    int64_t expect_bytes = 0;
     if (fread(&hdr, sizeof(hdr), 1, fp) == 1 &&
         hdr.magic == QOACACHE_MAGIC &&
         hdr.version == QOACACHE_VERSION &&
         hdr.src_size == (int64_t)st.st_size &&
         hdr.src_mtime == (int64_t)st.st_mtime &&
-        hdr.frames > 0 && hdr.data_bytes > 0) {
+        hdr.frames > 0 && hdr.frames <= (uint32_t)SND_MAX_FRAMES &&
+        hdr.data_bytes > 0 &&
+        (expect_bytes = 8
+            + (int64_t)((hdr.frames + QOA_FRAME_LEN - 1) / QOA_FRAME_LEN)
+                  * (8 + 2 * 16)
+            + (int64_t)((hdr.frames + QOA_SLICE_LEN - 1) / QOA_SLICE_LEN)
+                  * 2 * 8,
+         (int64_t)hdr.data_bytes == expect_bytes)) {
         fseek(fp, 0, SEEK_END);
         long fsz = ftell(fp);
         if (fsz == (long)(sizeof(hdr) + (size_t)hdr.data_bytes)) {
             fseek(fp, (long)sizeof(hdr), SEEK_SET);
             int16_t *buf = (int16_t *)malloc(hdr.data_bytes);
             if (buf && fread(buf, 1, hdr.data_bytes, fp) ==
-                           (size_t)hdr.data_bytes) {
+                           (size_t)hdr.data_bytes &&
+                snd_qoa_data_valid((const uint8_t *)buf, hdr.frames)) {
                 memset(out, 0, sizeof(*out));
                 out->pcm = buf;
                 out->frames = (int)hdr.frames;
@@ -2862,7 +3369,7 @@ static int load_ogg_retain(const char *path, Sample *out, int *reason)
     fseek(fp, 0, SEEK_END);
     long fsize = ftell(fp);
     fseek(fp, 0, SEEK_SET);
-    if (fsize <= 0) {
+    if (fsize <= 0 || fsize > 0x7fffffffL) {
         fclose(fp);
         if (reason) *reason = BANK_FAIL_DECODE;
         return 0;
@@ -2890,16 +3397,19 @@ static int load_ogg_retain(const char *path, Sample *out, int *reason)
     stb_vorbis_info info = stb_vorbis_get_info(v);
     unsigned int len = stb_vorbis_stream_length_in_samples(v);
     stb_vorbis_close(v);
-    if (info.sample_rate <= 0 || len == 0 ||
-        info.channels < 1 || info.channels > 2) {
+    int converted = 0;
+    if (!snd_rate_ok(info.sample_rate) || len == 0 ||
+        len > 0x7fffffffu ||
+        info.channels < 1 || info.channels > 2 ||
+        !snd_converted_frames((int64_t)len, info.sample_rate,
+                              &converted) || converted <= 0) {
         free(buf);
         if (reason) *reason = BANK_FAIL_DECODE;
         return 0;
     }
     memset(out, 0, sizeof(*out));
     out->pcm = (int16_t *)buf;
-    out->frames = (int)((int64_t)len * SOUND_RATE /
-                        (int64_t)info.sample_rate);
+    out->frames = converted;
     out->format = SAMPLE_FMT_OGG_VORBIS;
     out->data_bytes = (size_t)fsize;
     out->src_rate = info.sample_rate;
@@ -3055,19 +3565,20 @@ static int probe_wav_file(const char *path, size_t *out_bytes, int *reason,
     if (!fmt_seen || !data_seen || data_len == 0) {
         rsn = BANK_FAIL_FORMAT;
     } else if ((format != 1 && format != 3) ||
-               channels < 1 || channels > 2 || rate <= 0 ||
+               channels < 1 || channels > 2 || !snd_rate_ok(rate) ||
                (format == 1 && bits != 8 && bits != 16 &&
                 bits != 24 && bits != 32) ||
                (format == 3 && bits != 32)) {
         rsn = BANK_FAIL_UNSUPPORTED;
     } else {
         int bytes_per_sample = bits / 8;
-        int frames = (int)(data_len /
+        int64_t frames = (int64_t)(data_len /
                            (uint32_t)(bytes_per_sample * channels));
-        if (frames <= 0) {
+        int oframes = 0;
+        if (frames <= 0 ||
+            !snd_converted_frames(frames, rate, &oframes)) {
             rsn = BANK_FAIL_FORMAT;
         } else {
-            int64_t oframes = (int64_t)frames * SOUND_RATE / rate;
             *out_bytes = (size_t)oframes * sizeof(int16_t);
             if (out_channels) *out_channels = channels;
             if (reason) *reason = BANK_FAIL_NONE;
@@ -3093,12 +3604,15 @@ static int probe_ogg_file(const char *path, size_t *out_bytes, int *reason,
     stb_vorbis_info info = stb_vorbis_get_info(v);
     unsigned int len = stb_vorbis_stream_length_in_samples(v);
     stb_vorbis_close(v);
-    if (info.sample_rate <= 0 || len == 0) {
+    int oframes = 0;
+    if (!snd_rate_ok(info.sample_rate) || len == 0 ||
+        len > 0x7fffffffu ||
+        info.channels < 1 || info.channels > 2 ||
+        !snd_converted_frames((int64_t)len, info.sample_rate,
+                              &oframes)) {
         if (reason) *reason = BANK_FAIL_DECODE;
         return 0;
     }
-    int64_t oframes = (int64_t)len * SOUND_RATE /
-                      (int64_t)info.sample_rate;
     *out_bytes = (size_t)oframes * sizeof(int16_t);
     if (out_channels) *out_channels = info.channels;
     if (out_file_bytes) *out_file_bytes = fsize > 0 ? (size_t)fsize : 0;
@@ -3181,12 +3695,16 @@ static int probe_one_ex(const char *fullpath, ProbeInfo *info, int *reason)
 }
 
 /* 全量ロード時の格納モデルでの見積り（§29）: BGM-only の OGG は
- * 圧縮ファイルサイズ、BGM-only のステレオ WAV はステレオ PCM 分
- * （モノラル見積りの2倍）、それ以外は従来のモノラル見積り */
+ * 圧縮ファイルサイズ、それ以外のステレオはステレオ PCM 分
+ * （モノラル見積りの2倍）。キー音も §38 でステレオ保持になった
+ * ため、BGM-only でなくてもステレオ換算が要る（従来はキー音を
+ * モノラル量で見積もっており、全量ロード判定が過小だった。
+ * QOA 化後の実格納はこれ以下だが、変換前の PCM 量と BANK_LIMIT
+ * 判定はステレオ量で効く） */
 static size_t probe_full_model_bytes(const ProbeInfo *info, int bgm_only)
 {
     if (bgm_only && info->is_ogg) return info->file_bytes;
-    if (bgm_only && info->channels == 2) return info->bytes_mono * 2;
+    if (info->channels == 2) return info->bytes_mono * 2;
     return info->bytes_mono;
 }
 
@@ -3270,6 +3788,46 @@ struct SndStreamRt {
     double      pos_ms;     /* メイン側の現在位置（古い依頼の間引き用） */
 };
 
+/* ストリーミング状態（st_state / fail_reason / st_gen）はメインと
+ * ワーカーの両方が触るため、rt ミューテックスで保護する
+ * （第2回レビュー指摘9）。以下のヘルパーはロック未保持で呼ぶこと。
+ * ループで全IDを見る箇所はスナップショットを1回取ってから回す */
+static void snd_rt_lock(SoundBank *bank)
+{
+    if (bank->st_rt && bank->st_rt->mutex)
+        SDL_LockMutex(bank->st_rt->mutex);
+}
+static void snd_rt_unlock(SoundBank *bank)
+{
+    if (bank->st_rt && bank->st_rt->mutex)
+        SDL_UnlockMutex(bank->st_rt->mutex);
+}
+static int snd_state_get(SoundBank *bank, int id)
+{
+    snd_rt_lock(bank);
+    int v = bank->st_state[id];
+    snd_rt_unlock(bank);
+    return v;
+}
+static int snd_fail_reason_get(const SoundBank *bank, int id)
+{
+    /* const を外すのはミューテックス操作のためだけ */
+    SoundBank *b = (SoundBank *)bank;
+    snd_rt_lock(b);
+    int v = b->fail_reason[id];
+    snd_rt_unlock(b);
+    return v;
+}
+static void snd_snapshot_state_fail(SoundBank *bank,
+                                    unsigned char *states,
+                                    unsigned char *fails)
+{
+    snd_rt_lock(bank);
+    if (states) memcpy(states, bank->st_state, BMS_MAX_DEFS);
+    if (fails) memcpy(fails, bank->fail_reason, BMS_MAX_DEFS);
+    snd_rt_unlock(bank);
+}
+
 /* pos 以降で最初に使われる時刻。二度と使われなければ大きな値 */
 static double snd_next_use(const SoundBank *bank, int id, double pos)
 {
@@ -3285,11 +3843,15 @@ static double snd_next_use(const SoundBank *bank, int id, double pos)
     return bank->st_use_times[off + lo];
 }
 
-/* 使用時刻テーブルの構築（notes と bgm はどちらも時刻昇順なので、
- * マージしながら ID ごとのスライスへ積むとスライス内も昇順になる） */
+/* 使用時刻テーブルの構築（notes / bgm / ghosts はいずれも時刻
+ * 昇順なので、マージしながら ID ごとのスライスへ積むとスライス内も
+ * 昇順になる）。不可視キー音（ghosts、叩くと鳴る）も使用時刻に
+ * 含める: 含めないと ghost だけに現れる音が先読み対象から漏れ、
+ * 叩いた時点で常駐していない（第2回レビュー指摘10） */
 static int snd_build_use_table(SoundBank *bank, const BmsChart *chart)
 {
-    int total = chart->note_count + chart->bgm_count;
+    int total = chart->note_count + chart->bgm_count +
+                chart->ghost_count;
     bank->st_use_times = (double *)malloc(sizeof(double) *
                                           (size_t)(total > 0 ? total : 1));
     if (!bank->st_use_times) return 0;
@@ -3304,6 +3866,10 @@ static int snd_build_use_table(SoundBank *bank, const BmsChart *chart)
         int w = chart->bgm[i].wav;
         if (w > 0 && w < BMS_MAX_DEFS) cnt[w]++;
     }
+    for (int i = 0; i < chart->ghost_count; i++) {
+        int w = chart->ghosts[i].wav;
+        if (w > 0 && w < BMS_MAX_DEFS) cnt[w]++;
+    }
     int off = 0;
     int fill[BMS_MAX_DEFS];
     for (int id = 0; id < BMS_MAX_DEFS; id++) {
@@ -3312,16 +3878,29 @@ static int snd_build_use_table(SoundBank *bank, const BmsChart *chart)
         fill[id] = off;
         off += cnt[id];
     }
-    int ni = 0, bi = 0;
-    while (ni < chart->note_count || bi < chart->bgm_count) {
-        int take_note;
-        if (bi >= chart->bgm_count) take_note = 1;
-        else if (ni >= chart->note_count) take_note = 0;
-        else take_note = chart->notes[ni].time_ms <= chart->bgm[bi].time_ms;
+    int ni = 0, bi = 0, gi = 0;
+    while (ni < chart->note_count || bi < chart->bgm_count ||
+           gi < chart->ghost_count) {
+        /* 3列の先頭のうち最も早い時刻のものを取る（同着は
+         * notes → bgm → ghosts の順。スライス内の昇順は保たれる） */
+        int src = -1;
+        double best = 0.0;
+        if (ni < chart->note_count) {
+            src = 0; best = chart->notes[ni].time_ms;
+        }
+        if (bi < chart->bgm_count &&
+            (src < 0 || chart->bgm[bi].time_ms < best)) {
+            src = 1; best = chart->bgm[bi].time_ms;
+        }
+        if (gi < chart->ghost_count &&
+            (src < 0 || chart->ghosts[gi].time_ms < best)) {
+            src = 2; best = chart->ghosts[gi].time_ms;
+        }
         int w;
-        double t;
-        if (take_note) { w = chart->notes[ni].wav; t = chart->notes[ni].time_ms; ni++; }
-        else           { w = chart->bgm[bi].wav;   t = chart->bgm[bi].time_ms;   bi++; }
+        double t = best;
+        if (src == 0)      { w = chart->notes[ni].wav;  ni++; }
+        else if (src == 1) { w = chart->bgm[bi].wav;    bi++; }
+        else               { w = chart->ghosts[gi].wav; gi++; }
         if (w > 0 && w < BMS_MAX_DEFS) {
             bank->st_use_times[fill[w]++] = t;
             bank->st_use_cnt[w]++;
@@ -3338,7 +3917,9 @@ static void snd_install_resident(SoundBank *bank, int id, Sample *s)
     s->frames = 0;
     size_t bytes = sample_stored_bytes(&bank->samples[id]);
     bank->st_est[id] = bytes;   /* 見積りは実バイトで置き換える */
+    snd_rt_lock(bank);
     bank->st_state[id] = SND_ST_RESIDENT;
+    snd_rt_unlock(bank);
     bank->st_resident_bytes += bytes;
     bank->total_bytes += bytes;
     if (bank->st_resident_bytes > bank->st_peak_bytes)
@@ -3351,26 +3932,30 @@ static void snd_install_resident(SoundBank *bank, int id, Sample *s)
 static void snd_promote_ready(SoundBank *bank)
 {
     struct SndStreamRt *rt = bank->st_rt;
+    unsigned char states[BMS_MAX_DEFS];
+    snd_snapshot_state_fail(bank, states, NULL);
     size_t moved = 0;
     for (int id = 0; id < BMS_MAX_DEFS; id++) {
-        if (bank->st_state[id] != SND_ST_READY) continue;
+        if (states[id] != SND_ST_READY) continue;
         Sample s;
         size_t bytes;
-        if (rt && rt->mutex) SDL_LockMutex(rt->mutex);
+        snd_rt_lock(bank);
+        if (bank->st_state[id] != SND_ST_READY) {
+            snd_rt_unlock(bank);
+            continue;   /* スナップショット後に状態が変わった */
+        }
         s = bank->st_staged[id];
         bank->st_staged[id].pcm = NULL;
         bank->st_staged[id].frames = 0;
         bank->st_state[id] = SND_ST_NONE;   /* install で RESIDENT に */
+        bytes = sample_stored_bytes(&s);
         if (rt) {
-            bytes = sample_stored_bytes(&s);
             if (rt->pending > 0) rt->pending--;
             if (rt->pending_bytes >= bytes) rt->pending_bytes -= bytes;
             else rt->pending_bytes = 0;
             SDL_CondSignal(rt->cond);
-        } else {
-            bytes = sample_stored_bytes(&s);
         }
-        if (rt && rt->mutex) SDL_UnlockMutex(rt->mutex);
+        snd_rt_unlock(bank);
         if (!s.pcm) continue;
         snd_install_resident(bank, id, &s);   /* PCM の所有権は移る */
         moved += bytes;
@@ -3388,23 +3973,43 @@ static int snd_voice_pinned_locked(int id)
     return 0;
 }
 
-/* 常駐をやめる。再生中（ボイス参照中）の音源は解放しない */
+/* 常駐をやめる。再生中（ボイス参照中）の音源は解放しない。
+ * PCM の free とプールデコーダの閉鎖は voice_lock の外で行う
+ * （ロック内 free はコールバック停止時間に直結する。指摘9）。
+ * ロック内ではポインタの切り離しだけを行い、以降コールバックが
+ * そのメモリに触れないことを保証してから外で解放する */
 static void snd_evict_one(SoundBank *bank, int id)
 {
-    if (bank->st_state[id] != SND_ST_RESIDENT) return;
+    if (snd_state_get(bank, id) != SND_ST_RESIDENT) return;
+    void *detached[OGG_VOICE_HARD_MAX];
+    int ndet = 0;
+    int16_t *pcm = NULL;
     size_t bytes = 0;
     voice_lock();
-    if (!snd_voice_pinned_locked(id)) {
-        bytes = sample_stored_bytes(&bank->samples[id]);
-        free(bank->samples[id].pcm);
-        bank->samples[id].pcm = NULL;
-        bank->samples[id].frames = 0;
+    if (snd_voice_pinned_locked(id)) {
+        voice_unlock();
+        return;   /* ピン留め中 */
     }
+    /* アイドルなプールデコーダがこのサンプルの圧縮データを参照
+     * している場合は先に無効化する（解放後 UAF・誤ヒット防止） */
+    ndet = ogg_slots_invalidate_sample(&bank->samples[id], detached,
+                                       OGG_VOICE_HARD_MAX);
+    if (ndet < 0) {
+        voice_unlock();
+        return;   /* 発音中スロットが参照している */
+    }
+    bytes = sample_stored_bytes(&bank->samples[id]);
+    pcm = bank->samples[id].pcm;
+    bank->samples[id].pcm = NULL;
+    bank->samples[id].frames = 0;
     voice_unlock();
-    if (bytes == 0 && bank->samples[id].pcm) return;   /* ピン留め中 */
+    for (int i = 0; i < ndet; i++) ogg_dec_close(detached[i]);
+    free(pcm);
     bank->st_resident_bytes -= bytes;
     bank->total_bytes -= bytes;
+    snd_rt_lock(bank);
     bank->st_state[id] = SND_ST_NONE;
+    snd_rt_unlock(bank);
     bank->st_evicted++;
 }
 
@@ -3415,8 +4020,10 @@ static void snd_evict_pass(SoundBank *bank, double pos)
 {
     const double lo = pos - SOUND_STREAM_GRACE_MS;
     const double hi = pos + SOUND_STREAM_LOOKAHEAD_MS;
+    unsigned char states[BMS_MAX_DEFS];
+    snd_snapshot_state_fail(bank, states, NULL);
     for (int id = 0; id < BMS_MAX_DEFS; id++) {
-        if (bank->st_state[id] != SND_ST_RESIDENT) continue;
+        if (states[id] != SND_ST_RESIDENT) continue;
         if (snd_next_use(bank, id, lo) > hi)
             snd_evict_one(bank, id);
     }
@@ -3431,8 +4038,9 @@ static void snd_evict_pass(SoundBank *bank, double pos)
     int cand[BMS_MAX_DEFS];
     int n = 0;
     size_t floor_bytes = 0;
+    snd_snapshot_state_fail(bank, states, NULL);
     for (int id = 0; id < BMS_MAX_DEFS; id++) {
-        if (bank->st_state[id] != SND_ST_RESIDENT) continue;
+        if (states[id] != SND_ST_RESIDENT) continue;
         /* 計画側が「予算内」と判定した集合（st_keep）は落とさない。
          * ゲートとトリムで判定が食い違うと、入れた音を落として
          * また入れる空転になるため、両者を一致させる */
@@ -3462,39 +4070,50 @@ static void snd_evict_pass(SoundBank *bank, double pos)
  * 世代を進めてワーカー側の結果を無効化する */
 static int snd_load_sync(SoundBank *bank, int id)
 {
-    if (bank->st_state[id] == SND_ST_RESIDENT) return 1;
+    if (snd_state_get(bank, id) == SND_ST_RESIDENT) return 1;
     if (!bank->loaded[id] ||
-        bank->fail_reason[id] != BANK_FAIL_NONE) return 0;
-    if (bank->st_state[id] == SND_ST_READY) {
-        /* この1件だけ先に昇格させる */
+        snd_fail_reason_get(bank, id) != BANK_FAIL_NONE) return 0;
+    {
+        /* READY ならこの1件だけ先に昇格させる（状態確認と受け渡しは
+         * 同じロック区間で行う） */
         struct SndStreamRt *rt = bank->st_rt;
         Sample s;
-        if (rt && rt->mutex) SDL_LockMutex(rt->mutex);
-        s = bank->st_staged[id];
-        bank->st_staged[id].pcm = NULL;
-        bank->st_staged[id].frames = 0;
-        bank->st_state[id] = SND_ST_NONE;
-        if (rt) {
-            size_t bytes = sample_stored_bytes(&s);
-            if (rt->pending > 0) rt->pending--;
-            if (rt->pending_bytes >= bytes) rt->pending_bytes -= bytes;
-            else rt->pending_bytes = 0;
-            SDL_CondSignal(rt->cond);
+        int ready = 0;
+        snd_rt_lock(bank);
+        if (bank->st_state[id] == SND_ST_READY) {
+            ready = 1;
+            s = bank->st_staged[id];
+            bank->st_staged[id].pcm = NULL;
+            bank->st_staged[id].frames = 0;
+            bank->st_state[id] = SND_ST_NONE;
+            if (rt) {
+                size_t bytes = sample_stored_bytes(&s);
+                if (rt->pending > 0) rt->pending--;
+                if (rt->pending_bytes >= bytes)
+                    rt->pending_bytes -= bytes;
+                else rt->pending_bytes = 0;
+                SDL_CondSignal(rt->cond);
+            }
         }
-        if (rt && rt->mutex) SDL_UnlockMutex(rt->mutex);
-        if (!s.pcm) return 0;
-        snd_install_resident(bank, id, &s);
-        return 1;
+        snd_rt_unlock(bank);
+        if (ready) {
+            if (!s.pcm) return 0;
+            snd_install_resident(bank, id, &s);
+            return 1;
+        }
     }
-    if (bank->st_state[id] == SND_ST_QUEUED ||
-        bank->st_state[id] == SND_ST_DECODING) {
-        /* ワーカーの仕掛かりを無効化してから自分で読む。ワーカーは
-         * 世代不一致で結果を破棄する（PCM の所有権は衝突しない） */
-        struct SndStreamRt *rt = bank->st_rt;
-        if (rt && rt->mutex) SDL_LockMutex(rt->mutex);
-        bank->st_gen[id]++;
-        bank->st_state[id] = SND_ST_NONE;
-        if (rt && rt->mutex) SDL_UnlockMutex(rt->mutex);
+    {
+        /* ワーカーの仕掛かりがあれば無効化してから自分で読む。
+         * ワーカーは世代不一致で結果を破棄する（PCM の所有権は
+         * 衝突しない）。失敗記録も世代が現行の場合だけ行うため、
+         * ここで無効化された旧依頼の失敗が恒久抑止にはならない */
+        snd_rt_lock(bank);
+        if (bank->st_state[id] == SND_ST_QUEUED ||
+            bank->st_state[id] == SND_ST_DECODING) {
+            bank->st_gen[id]++;
+            bank->st_state[id] = SND_ST_NONE;
+        }
+        snd_rt_unlock(bank);
     }
     char full[1200];
     snd_full_path(bank->st_chart, id, full, sizeof(full));
@@ -3508,8 +4127,10 @@ static int snd_load_sync(SoundBank *bank, int id)
         if (have_actual) cache_hit = snd_qoacache_read(actual, &s);
     }
     if (!cache_hit && !load_one_stream(full, &s, &reason)) {
+        snd_rt_lock(bank);
         bank->fail_reason[id] = (unsigned char)reason;
         bank->st_decode_failed++;
+        snd_rt_unlock(bank);
         char idstr[3];
         wav_id_str(id, bank->st_chart->base62, idstr);
         SDL_Log("sound: stream: #WAV%s '%s' decode failed: %s",
@@ -3581,13 +4202,15 @@ static void snd_sync_window(SoundBank *bank, double pos)
     int ids[BMS_MAX_DEFS];
     double nexts[BMS_MAX_DEFS];
     int n = snd_window_ids(bank, pos, ids, nexts, BMS_MAX_DEFS);
+    unsigned char states[BMS_MAX_DEFS], fails[BMS_MAX_DEFS];
+    snd_snapshot_state_fail(bank, states, fails);
     for (int i = 0; i < n; i++) {
         int id = ids[i];
-        if (bank->st_state[id] == SND_ST_RESIDENT) {
+        if (states[id] == SND_ST_RESIDENT) {
             bank->st_keep[id] = 1;   /* 既に居るものは追い出さない */
             continue;
         }
-        if (bank->fail_reason[id] != BANK_FAIL_NONE) continue;
+        if (fails[id] != BANK_FAIL_NONE) continue;
         if (bank->st_resident_bytes > bank->st_budget &&
             nexts[i] > pos + SOUND_STREAM_SYNC_EXEMPT_MS)
             continue;
@@ -3756,9 +4379,15 @@ static int SDLCALL snd_worker_main(void *data)
         }
 
         SDL_LockMutex(rt->mutex);
-        if (ok && !rt->quit &&
-            bank->st_state[id] == SND_ST_DECODING &&
-            bank->st_gen[id] == gen && rt->gen == gen) {
+        /* この依頼がまだ現行か（シーク/同期読みで無効化されて
+         * いないか）。旧世代の結果は成功・失敗とも捨てる。とくに
+         * 失敗を記録すると fail_reason が恒久的に立ち、同期読みで
+         * 既に常駐している音まで再ロード不能になるため、失敗記録は
+         * 現行世代の場合だけ行う（第2回レビュー指摘9） */
+        int current = !rt->quit &&
+                      bank->st_state[id] == SND_ST_DECODING &&
+                      bank->st_gen[id] == gen && rt->gen == gen;
+        if (ok && current) {
             bank->st_staged[id] = s;
             s.pcm = NULL;
             s.frames = 0;
@@ -3767,10 +4396,9 @@ static int SDLCALL snd_worker_main(void *data)
             rt->pending_bytes +=
                 sample_stored_bytes(&bank->st_staged[id]);
         } else {
-            if (bank->st_state[id] == SND_ST_DECODING &&
-                bank->st_gen[id] == gen)
+            if (current)
                 bank->st_state[id] = SND_ST_NONE;
-            if (!ok && !rt->quit) {
+            if (!ok && current) {
                 bank->fail_reason[id] = (unsigned char)reason;
                 bank->st_decode_failed++;
                 char idstr[3];
@@ -3843,11 +4471,10 @@ static void snd_enqueue(SoundBank *bank, int id, int prio)
 {
     struct SndStreamRt *rt = bank->st_rt;
     if (!rt || !rt->thread) return;
-    if (!bank->loaded[id] ||
-        bank->fail_reason[id] != BANK_FAIL_NONE) return;
-    if (bank->st_state[id] != SND_ST_NONE) return;
+    if (!bank->loaded[id]) return;
     SDL_LockMutex(rt->mutex);
-    if (bank->st_state[id] == SND_ST_NONE &&
+    if (bank->fail_reason[id] == BANK_FAIL_NONE &&
+        bank->st_state[id] == SND_ST_NONE &&
         rt->count < SND_QUEUE_MAX) {
         if (prio) {
             rt->head = (rt->head + SND_QUEUE_MAX - 1) % SND_QUEUE_MAX;
@@ -3915,11 +4542,13 @@ void bank_stream_update(SoundBank *bank, double pos_ms, int paused)
     int sync_left = (rt && rt->thread) ? 0 : SND_SYNC_PER_UPDATE;
     size_t planned = 0;
     memset(bank->st_keep, 0, sizeof(bank->st_keep));
+    unsigned char states[BMS_MAX_DEFS], fails[BMS_MAX_DEFS];
+    snd_snapshot_state_fail(bank, states, fails);
     for (int i = 0; i < n; i++) {
         int id = ids[i];
-        if (bank->fail_reason[id] != BANK_FAIL_NONE) continue;
+        if (fails[id] != BANK_FAIL_NONE) continue;
         int urgent = nexts[i] <= pos_ms + 3000.0;
-        if (bank->st_state[id] != SND_ST_NONE) {
+        if (states[id] != SND_ST_NONE) {
             planned += bank->st_est[id];   /* 枠は占有済み */
             /* 累積が予算内に収まる順位のものと、差し迫ったものは
              * トリムから保護する（ゲートとトリムの判定一致） */
@@ -3969,9 +4598,12 @@ void bank_stream_stats(const SoundBank *bank, SoundStreamStats *out)
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!bank) return;
+    SoundBank *b = (SoundBank *)bank;
+    snd_rt_lock(b);
     out->promoted = bank->st_promoted;
     out->evicted = bank->st_evicted;
     out->decode_failed = bank->st_decode_failed;
+    snd_rt_unlock(b);
     out->miss = g_snd_stream_miss;
     out->peak_resident = bank->st_peak_bytes;
     out->resident = bank->st_resident_bytes;
@@ -4002,7 +4634,7 @@ static void snd_preread_cache(SoundBank *bank, const BmsChart *chart)
     double total = 0.0;
     for (int id = 0; id < BMS_MAX_DEFS; id++) {
         if (!bank->loaded[id] ||
-            bank->fail_reason[id] != BANK_FAIL_NONE) continue;
+            snd_fail_reason_get(bank, id) != BANK_FAIL_NONE) continue;
         if (bank->st_use_cnt[id] == 0) continue;   /* 未使用は温めない */
         char full[1200], actual[1200], cpath[1200];
         snd_full_path(chart, id, full, sizeof(full));
@@ -4568,4 +5200,89 @@ void bank_free(SoundBank *bank)
     bank->total_bytes = 0;
     bank->loaded_count = 0;
     bank->failed_count = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* 次曲プリロード（契約は sound.h の bank_load_preload 参照）          */
+/*                                                                     */
+/* bank_load をそのまま使うと、演奏中セッションに対して次の副作用が  */
+/* あるため専用経路にする:                                             */
+/*   - g_snd_live をプリロード側バンクへ付け替える（fps 行の常駐量   */
+/*     が次曲側を指し、bank_free で NULL に戻ってしまう）             */
+/*   - mixer_stats_reset と g_snd_stream_miss リセットで演奏中曲の    */
+/*     統計が消える                                                    */
+/*   - load_progress が演奏中セッションのロード進捗記録へ書く         */
+/*   - 分割読み込み判定になるとワーカースレッドが起動し、初期         */
+/*     ウィンドウ分しか温まらないうえ、破棄時の bank_free が          */
+/*     mixer_stop_all で演奏中のボイスを全て止めてしまう              */
+/*   - 全量ロード経路は QOA ディスクキャッシュを読まない・書かない    */
+/*     ため、次曲が分割読み込みの場合に一番効くキャッシュ温めに       */
+/*     ならない                                                        */
+/* そこで、分割読み込みの1ファイル処理（snd_load_sync / ワーカーと   */
+/* 同じ手順）を全定義について呼び出しスレッドで回し、サンプルは      */
+/* 1件ずつ即解放する。触る共有状態は QOA ディスクキャッシュ           */
+/* （一時名＋rename で原子的に置き換わり、演奏中ワーカーと同時に     */
+/* 書いても読み手は壊れたファイルを見ない）と pathutil の解決         */
+/* キャッシュ（内部ロックあり）だけで、どちらも既にワーカーと         */
+/* メインの並行利用が前提になっている。                              */
+/* ------------------------------------------------------------------ */
+
+/* プリロード中断フラグ（bank_preload_cancel が任意スレッド
+ * から立てる。ファイル単位で確認する） */
+static volatile int g_preload_cancel;
+
+void bank_preload_cancel(void)
+{
+    g_preload_cancel = 1;
+}
+
+int bank_preload_cancelled(void)
+{
+    return g_preload_cancel;
+}
+
+int bank_load_preload(const BmsChart *chart, int *defined_out,
+                      int *failed_out)
+{
+    if (defined_out) *defined_out = 0;
+    if (failed_out) *failed_out = 0;
+    if (!chart) return -1;
+    g_preload_cancel = 0;
+
+    int defined = 0, warmed = 0, failed = 0;
+    for (int id = 0; id < BMS_MAX_DEFS; id++) {
+        if (g_preload_cancel) break;
+        if (!chart->wav_defined[id]) continue;
+        defined++;
+        char full[1200];
+        snd_full_path(chart, id, full, sizeof(full));
+        Sample s;
+        memset(&s, 0, sizeof(s));
+        int reason = BANK_FAIL_NONE;
+        /* §42: QOA ディスクキャッシュがあればデコードごと省く
+         * （キャッシュファイル自体のページキャッシュも温まる） */
+        char actual[1200];
+        int have_actual = 0, cache_hit = 0;
+        if (snd_qoa_product_enabled() && snd_qoacache_enabled()) {
+            have_actual = snd_resolve_actual(full, actual, sizeof(actual));
+            if (have_actual) cache_hit = snd_qoacache_read(actual, &s);
+        }
+        if (!cache_hit && !load_one_stream(full, &s, &reason)) {
+            failed++;
+            continue;   /* 個別失敗は bank_load と同じく致命傷にしない */
+        }
+        if (!cache_hit) {
+            /* 分割読み込み経路と同じく BGM-only も含めて QOA 化し、
+             * 結果をディスクキャッシュへ書く（次曲ロード時の
+             * デコード＋エンコードを省くのが狙い） */
+            if (snd_qoa_product_enabled())
+                sample_make_qoa(&s, 1);
+            if (have_actual) snd_qoacache_write(actual, &s);
+        }
+        free(s.pcm);
+        warmed++;
+    }
+    if (defined_out) *defined_out = defined;
+    if (failed_out) *failed_out = failed;
+    return warmed;
 }

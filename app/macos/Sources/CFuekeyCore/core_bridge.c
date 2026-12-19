@@ -12,6 +12,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -30,6 +31,7 @@
 #include "playlist.h"
 #include "score.h"
 #include "game.h"
+#include "bga.h"
 #include "sound.h"
 #include "movie.h"
 #include "pathutil.h"
@@ -168,6 +170,7 @@ int fuekey169_library_load(const char *root)
                         : find_thumbnail(e->path);
         s->thumbnail_path = g_thumbs[i];
         s->folder       = e->folder;
+        s->has_base_bga = e->has_base_bga;
     }
 
     int ng = g_lib.group_count;
@@ -329,6 +332,45 @@ void fuekey169_config_set_autoplay(int on)
 {
     ensure_cfg();
     g_cfg.autoplay = on ? 1 : 0;
+    save_cfg();
+}
+
+int fuekey169_config_gen_bga(void)
+{
+    ensure_cfg();
+    return g_cfg.gen_bga;
+}
+
+void fuekey169_config_gen_bga_set(int on)
+{
+    ensure_cfg();
+    g_cfg.gen_bga = on ? 1 : 0;
+    save_cfg();
+}
+
+int fuekey169_config_play_movie(void)
+{
+    ensure_cfg();
+    return g_cfg.play_movie;
+}
+
+void fuekey169_config_set_play_movie(int on)
+{
+    ensure_cfg();
+    g_cfg.play_movie = on ? 1 : 0;
+    save_cfg();
+}
+
+int fuekey169_config_show_fast_slow(void)
+{
+    ensure_cfg();
+    return g_cfg.show_fast_slow;
+}
+
+void fuekey169_config_set_show_fast_slow(int on)
+{
+    ensure_cfg();
+    g_cfg.show_fast_slow = on ? 1 : 0;
     save_cfg();
 }
 
@@ -584,14 +626,96 @@ void fuekey169_config_reset_key_binds(int key_mode)
 /* プレイセッション                                                    */
 /* ------------------------------------------------------------------ */
 
+/* 生成映像（gen_bga）の受け渡し状態。fuekey169_game_set_
+ * genbga_live はセッション引数を持たない契約のため、次ロード
+ * 用のライブ注入設定をブリッジ側で保持し、begin/start の入口
+ * でセッションへ渡す。あわせて直近のセッションも覚えておき、
+ * begin 後 finish 前に呼ばれた場合でもそのセッションへ直接
+ * 届ける。フレーム push と位置取得も現行セッションへ転送
+ * する。設定は1回分のロードで消費する（finish 完了／
+ * セッション破棄で解除し、次の曲へ持ち越さない） */
+static void *g_game_session = NULL;
+/* g_game_session とライブ注入設定の保護。push/pos/set_live は
+ * 生成映像スレッドから、create/destroy はメインから呼ばれる
+ * ため、破棄中のセッションへ push が入る窓を塞ぐ。destroy は
+ * このロック保持中に game_destroy まで行う */
+static pthread_mutex_t g_game_session_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_genbga_live_enable = 0;  /* 次ロード用 */
+static int g_genbga_live_w = 0;
+static int g_genbga_live_h = 0;
+
+static void genbga_live_clear(void)
+{
+    g_genbga_live_enable = 0;
+    g_genbga_live_w = 0;
+    g_genbga_live_h = 0;
+}
+
+void fuekey169_game_set_genbga_live(int enable, int w, int h)
+{
+    pthread_mutex_lock(&g_game_session_mu);
+    if (enable && w >= 1 && h >= 1) {
+        g_genbga_live_enable = 1;
+        g_genbga_live_w = w;
+        g_genbga_live_h = h;
+    } else {
+        genbga_live_clear();
+    }
+    if (g_game_session)
+        game_set_genbga_live((GameSession *)g_game_session,
+                             g_genbga_live_enable,
+                             g_genbga_live_w, g_genbga_live_h);
+    pthread_mutex_unlock(&g_game_session_mu);
+}
+
+void fuekey169_game_genbga_push_frame(const unsigned char *rgba,
+                                      int w, int h, int pitch,
+                                      double target_ms)
+{
+    pthread_mutex_lock(&g_game_session_mu);
+    if (g_game_session)
+        game_genbga_push_frame((GameSession *)g_game_session,
+                               rgba, w, h, pitch, target_ms);
+    pthread_mutex_unlock(&g_game_session_mu);
+}
+
+void fuekey169_game_genbga_clear_frames(void)
+{
+    pthread_mutex_lock(&g_game_session_mu);
+    if (g_game_session)
+        game_genbga_clear_frames((GameSession *)g_game_session);
+    pthread_mutex_unlock(&g_game_session_mu);
+}
+
+double fuekey169_game_pos_ms(void)
+{
+    pthread_mutex_lock(&g_game_session_mu);
+    double pos = g_game_session
+        ? game_pos_ms((GameSession *)g_game_session) : -1.0;
+    pthread_mutex_unlock(&g_game_session_mu);
+    return pos;
+}
+
 void *fuekey169_game_create(void)
 {
-    return game_create();
+    void *s = game_create();
+    if (s) {
+        pthread_mutex_lock(&g_game_session_mu);
+        g_game_session = s;
+        pthread_mutex_unlock(&g_game_session_mu);
+    }
+    return s;
 }
 
 void fuekey169_game_destroy(void *session)
 {
+    pthread_mutex_lock(&g_game_session_mu);
+    if (g_game_session == session) {
+        g_game_session = NULL;
+        genbga_live_clear();
+    }
     game_destroy((GameSession *)session);
+    pthread_mutex_unlock(&g_game_session_mu);
 }
 
 void fuekey169_game_set_window_frame(void *session,
@@ -600,8 +724,8 @@ void fuekey169_game_set_window_frame(void *session,
     game_set_window_frame((GameSession *)session, x, y, w, h);
 }
 
-int fuekey169_game_start(void *session, const char *chart_path,
-                         int autoplay, char *err, int err_size)
+/* 開始入口で読み込み済み設定をセッションへ渡す（start/begin 共通） */
+static void apply_cfg_to_session(void *session)
 {
     ensure_cfg();
     game_set_key_config((GameSession *)session, &g_cfg);
@@ -610,22 +734,36 @@ int fuekey169_game_start(void *session, const char *chart_path,
                             g_cfg.judge_y_offset);
     game_set_hs_config((GameSession *)session, g_cfg.hs_mode,
                        g_cfg.display_time_ms);
-    return game_start((GameSession *)session, chart_path, autoplay,
-                      g_cfg.bga_margin_mode, g_cfg.header_mode,
-                      g_cfg.hispeed, g_cfg.master_volume, g_cfg.offset_ms,
-                      err, err_size);
+    /* 生成映像: ON/OFF と次ロード用ライブ注入設定（未設定なら
+     * 解除を渡し、前曲の設定を持ち越さない） */
+    game_set_gen_bga((GameSession *)session, g_cfg.gen_bga);
+    game_set_play_movie((GameSession *)session, g_cfg.play_movie);
+    game_set_show_fast_slow((GameSession *)session,
+                            g_cfg.show_fast_slow);
+    game_set_genbga_live((GameSession *)session,
+                         g_genbga_live_enable,
+                         g_genbga_live_w, g_genbga_live_h);
+}
+
+int fuekey169_game_start(void *session, const char *chart_path,
+                         int autoplay, char *err, int err_size)
+{
+    apply_cfg_to_session(session);
+    int ok = game_start((GameSession *)session, chart_path, autoplay,
+                        g_cfg.bga_margin_mode, g_cfg.header_mode,
+                        g_cfg.hispeed, g_cfg.master_volume,
+                        g_cfg.offset_ms, err, err_size);
+    /* ライブ注入設定は1回分のロードで消費する */
+    genbga_live_clear();
+    return ok;
 }
 
 int fuekey169_game_begin_load(void *session, const char *chart_path,
                               int autoplay, char *err, int err_size)
 {
-    ensure_cfg();
-    game_set_key_config((GameSession *)session, &g_cfg);
-    game_set_dark_mode((GameSession *)session, g_cfg.dark_mode);
-    game_set_judge_y_offset((GameSession *)session,
-                            g_cfg.judge_y_offset);
-    game_set_hs_config((GameSession *)session, g_cfg.hs_mode,
-                       g_cfg.display_time_ms);
+    apply_cfg_to_session(session);
+    /* begin が失敗した場合は設定を保持し、リトライで使える
+     * ようにする（消費は finish 完了時） */
     return game_begin_load((GameSession *)session, chart_path, autoplay,
                            g_cfg.bga_margin_mode, g_cfg.header_mode,
                            g_cfg.hispeed, g_cfg.master_volume,
@@ -634,7 +772,10 @@ int fuekey169_game_begin_load(void *session, const char *chart_path,
 
 int fuekey169_game_finish_load(void *session, char *err, int err_size)
 {
-    return game_finish_load((GameSession *)session, err, err_size);
+    int ok = game_finish_load((GameSession *)session, err, err_size);
+    /* ライブ注入設定は1回分のロードで消費する */
+    genbga_live_clear();
+    return ok;
 }
 
 void fuekey169_game_set_load_shell_ui(void *session, int on)
@@ -879,6 +1020,129 @@ int fuekey169_playlist_delete(const char *name)
     }
     playlist_set_scan(&g_plset, g_pl_dir);
     return 1;
+}
+
+int fuekey169_playlist_rename(const char *old_name, const char *new_name)
+{
+    if (!g_col_dir[0] || !old_name || !new_name) return 0;
+    if (!playlist_rename(&g_plset, g_pl_dir, old_name, new_name))
+        return 0;
+    /* 現在ロード中が改名対象なら、名前だけ追随させる（エントリは
+     * そのまま。playlist_load のキャッシュ判定も新しい名前で当たる
+     * ようになる。次回保存も新しいファイルへ書かれる） */
+    if (g_pl_loaded && strcmp(g_pl_name, old_name) == 0) {
+        snprintf(g_pl_name, sizeof g_pl_name, "%s", new_name);
+        snprintf(g_pl.name, sizeof g_pl.name, "%s", new_name);
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* 次曲プリロード（プレイリスト連続再生用。契約は core_bridge.h）      */
+/* ------------------------------------------------------------------ */
+
+static double preload_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+/* ファイルを先頭から読み切ってページキャッシュを温める（デコードは
+ * しない）。読めたバイト数を返し、開けなければ -1。limit バイトで
+ * 打ち切る（巨大な動画 BGA で演奏中曲のキャッシュを押し出さない
+ * ための上限。打ち切った場合は *truncated に 1 を書く） */
+static long long preload_warm_file(const char *path, long long limit,
+                                   int *truncated)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    char buf[64 * 1024];
+    long long total = 0;
+    size_t r;
+    while ((r = fread(buf, 1, sizeof buf, fp)) > 0) {
+        total += (long long)r;
+        if (total >= limit) {
+            /* まだ続きがあるかだけ確認して打ち切る */
+            if (fread(buf, 1, 1, fp) > 0 && truncated) *truncated = 1;
+            break;
+        }
+    }
+    fclose(fp);
+    return total;
+}
+
+void fuekey169_preload_cancel(void)
+{
+    bank_preload_cancel();
+}
+
+int fuekey169_preload_chart(const char *chart_path)
+{
+    if (!chart_path || !chart_path[0]) return -1;
+    const double t0 = preload_now_ms();
+
+    char err[256];
+    BmsChart *c = chart_load(chart_path, err, sizeof err);
+    if (!c) {
+        char line[1400];
+        snprintf(line, sizeof line, "preload: %s failed (%s)",
+                 chart_path, err);
+        game_log_line(line);
+        return -1;
+    }
+
+    /* 音源: 全件デコードして破棄（QOA ディスクキャッシュ温め）。
+     * 演奏中セッションのグローバルには触れない専用経路 */
+    int defined = 0, failed = 0;
+    int warmed = bank_load_preload(c, &defined, &failed);
+
+    /* BGA 素材: #BMP 定義の実ファイルを読んでページキャッシュを
+     * 温める。同じファイルを指す定義は1回だけ読む。合計上限は
+     * 256MB（動画 BGA の全読みで演奏中曲側を押し出さないため） */
+    const long long bga_limit = 256LL * 1024 * 1024;
+    long long bga_bytes = 0;
+    int bga_files = 0, bga_truncated = 0;
+    ensure_cfg();
+    for (int id = 0; id < BMS_MAX_DEFS; id++) {
+        if (bank_preload_cancelled()) break;
+        if (!c->bmp_defined[id] || !c->bmp_name[id][0]) continue;
+        /* プレイ動画 OFF では動画素材を温めない（再生されない） */
+        if (!g_cfg.play_movie && bga_path_is_movie(c->bmp_name[id]))
+            continue;
+        int dup = 0;
+        for (int j = 0; j < id; j++) {
+            if (c->bmp_defined[j] &&
+                strcmp(c->bmp_name[j], c->bmp_name[id]) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (bga_bytes >= bga_limit) { bga_truncated = 1; break; }
+        char path[1400];
+        snprintf(path, sizeof path, "%s/%s", c->dir, c->bmp_name[id]);
+        for (char *q = path; *q; q++) if (*q == '\\') *q = '/';
+        long long n = preload_warm_file(path, bga_limit - bga_bytes,
+                                        &bga_truncated);
+        if (n >= 0) {
+            bga_files++;
+            bga_bytes += n;
+        }
+    }
+    bms_free(c);
+
+    int ms = (int)(preload_now_ms() - t0 + 0.5);
+    if (ms < 0) ms = 0;
+    char line[1600];
+    snprintf(line, sizeof line,
+             "preload: %s %dms (sounds %d/%d, failed %d, "
+             "bga %d files %.1fMB%s)",
+             chart_path, ms, warmed, defined, failed,
+             bga_files, bga_bytes / 1048576.0,
+             bga_truncated ? ", truncated" : "");
+    game_log_line(line);
+    return ms;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2144,23 +2408,635 @@ int fuekey169_preview_clear_ng(const char *chart_path,
  * fuekey169_preview_gif の evs 収集と同じ条件（kind == BASE かつ
  * ファイルが実在）で判定する。曲名ロゴサムネイル（Swift 側の
  * CoreLogo）の対象曲の切り分け専用で、生成自体は行わない */
+/* 読み込み済み譜面に対する同じ判定（genbga JSON と共用） */
+static int chart_has_base_bga_loaded(const BmsChart *c)
+{
+    for (int i = 0; i < c->bga_count; i++) {
+        if (c->bga[i].kind != BMS_BGA_BASE) continue;
+        const char *name = c->bmp_name[c->bga[i].bmp];
+        if (!name || !name[0]) continue;
+        char path[1400];
+        snprintf(path, sizeof path, "%s/%s", c->dir, name);
+        if (file_exists(path)) return 1;
+    }
+    return 0;
+}
+
 int fuekey169_chart_has_base_bga(const char *chart_path)
 {
     if (!chart_path) return 0;
     char err[128];
     BmsChart *c = chart_load(chart_path, err, sizeof err);
     if (!c) return 0;
-    int found = 0;
-    for (int i = 0; i < c->bga_count && !found; i++) {
-        if (c->bga[i].kind != BMS_BGA_BASE) continue;
-        const char *name = c->bmp_name[c->bga[i].bmp];
-        if (!name || !name[0]) continue;
-        char path[1400];
-        snprintf(path, sizeof path, "%s/%s", c->dir, name);
-        if (file_exists(path)) found = 1;
-    }
+    int found = chart_has_base_bga_loaded(c);
     bms_free(c);
     return found;
+}
+
+/* ------------------------------------------------------------------ */
+/* 生成映像用 構造データ JSON（fuekey169_chart_genbga_json）            */
+/*                                                                    */
+/* BGA 無し譜面へ生成映像をライブ注入する機能（config の gen_bga）   */
+/* の生成側（シェル）へ渡す譜面構造。推定は小節ごとの発音密度         */
+/* （notes＋bgm。同時押しは時刻で重複除去した打数を主に、同時押し     */
+/* の追加分は半分の重み）から行う:                                    */
+/*   sections: 4小節グリッド上の境界候補から、前後4小節の平均密度     */
+/*     の落差が大きい点と「空小節明け」を選び、最低8小節間隔で        */
+/*     5〜10区間目安。候補が足りない単調な譜面は大きな空白区間を       */
+/*     等間隔に割るフォールバック。label は区間平均密度が近い         */
+/*     （比 0.8〜1.25）区間同士で再利用する                          */
+/*   rhythm.nokick: 直前4小節平均の30%以下へ急落した2小節以上の       */
+/*     区間。trend は区間後に密度が戻れば "rise"、そうでなければ      */
+/*     "decay"                                                        */
+/*   rhythm.rolls: セクション境界直前1〜2小節に限定し、16分相当       */
+/*     （per=4）／8分相当（per=2）以下の発音間隔が連続する区間。      */
+/*     beat/len は拍単位で、拍子は4/4前提の近似（1小節=4拍換算。      */
+/*     小節長変更・BPM変更は measure_start_ms に織り込み済み）         */
+/*   groups: 同じ label・同じ長さのセクションが複数あれば開始小節     */
+/*     一覧（loop 検出は省略）                                        */
+/* 密度は「1小節あたり発音数」で正規化し、小節長が極端に短い場合     */
+/* （中央値の半分未満）だけ時間密度で補正する                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char  *buf;
+    size_t len, cap;
+    int    oom;
+} GbStr;
+
+static void gb_putn(GbStr *s, const char *p, size_t n)
+{
+    if (s->oom) return;
+    if (s->len + n + 1 > s->cap) {
+        size_t cap = s->cap ? s->cap : 4096;
+        while (cap < s->len + n + 1) cap *= 2;
+        char *nb = realloc(s->buf, cap);
+        if (!nb) { s->oom = 1; return; }
+        s->buf = nb;
+        s->cap = cap;
+    }
+    memcpy(s->buf + s->len, p, n);
+    s->len += n;
+    s->buf[s->len] = '\0';
+}
+
+static void gb_puts(GbStr *s, const char *p)
+{
+    gb_putn(s, p, strlen(p));
+}
+
+static void gb_printf(GbStr *s, const char *fmt, ...)
+{
+    char tmp[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    gb_puts(s, tmp);
+}
+
+/* JSON 文字列（引用符込み）。UTF-8 バイト列はそのまま通す */
+static void gb_json_string(GbStr *s, const char *p)
+{
+    gb_puts(s, "\"");
+    for (const unsigned char *u = (const unsigned char *)p; *u; u++) {
+        switch (*u) {
+        case '"':  gb_puts(s, "\\\""); break;
+        case '\\': gb_puts(s, "\\\\"); break;
+        case '\n': gb_puts(s, "\\n"); break;
+        case '\r': gb_puts(s, "\\r"); break;
+        case '\t': gb_puts(s, "\\t"); break;
+        default:
+            if (*u < 0x20) gb_printf(s, "\\u%04x", *u);
+            else gb_putn(s, (const char *)u, 1);
+            break;
+        }
+    }
+    gb_puts(s, "\"");
+}
+
+/* JSON 数値。整数に近ければ整数、そうでなければ小数3桁まで
+ * （末尾の 0 は落とす） */
+static void gb_number(GbStr *s, double v)
+{
+    double r = floor(v + 0.5);
+    if (fabs(v - r) < 1e-9) {
+        gb_printf(s, "%lld", (long long)r);
+        return;
+    }
+    char tmp[64];
+    snprintf(tmp, sizeof tmp, "%.3f", v);
+    size_t n = strlen(tmp);
+    while (n > 0 && tmp[n - 1] == '0') tmp[--n] = '\0';
+    if (n > 0 && tmp[n - 1] == '.') tmp[--n] = '\0';
+    gb_puts(s, tmp);
+}
+
+static int gb_double_cmp(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static int gb_int_cmp(const void *a, const void *b)
+{
+    int x = *(const int *)a, y = *(const int *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/* 時刻 t が属する小節（measure_start_ms の二分探索）。
+ * 範囲外は 0..M-1 に丸める */
+static int gb_measure_at(const BmsChart *c, double t)
+{
+    int lo = 0, hi = c->measure_count - 1;
+    if (hi < 0) return 0;
+    while (lo < hi) {
+        int mid = lo + (hi - lo + 1) / 2;
+        if (c->measure_start_ms[mid] <= t) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+static double gb_avg(const double *dens, int from, int to)
+{
+    if (to <= from) return 0.0;
+    double sum = 0.0;
+    for (int i = from; i < to; i++) sum += dens[i];
+    return sum / (double)(to - from);
+}
+
+typedef struct { int start, len, label; double avg; } GbSection;
+typedef struct { int start, len, rise; } GbNokick;
+typedef struct { double beat, len; int per; } GbRoll;
+
+/* セクション推定。bounds（境界小節）から sections を作って
+ * 件数を返す。sections は呼び出し側が M/8+2 件分確保すること */
+static int gb_estimate_sections(const double *dens, int m_count,
+                                double mean, GbSection *sections)
+{
+    if (m_count <= 0) return 0;
+    int *bounds = malloc(sizeof(int) * (size_t)(m_count / 8 + 2));
+    if (!bounds) return 0;
+    int nb = 0;
+
+    if (m_count >= 16) {
+        int desired = (m_count + 5) / 10;      /* 5〜10区間目安 */
+        if (desired < 2) desired = 2;
+        if (desired > 10) desired = 10;
+        if (desired > m_count / 8) desired = m_count / 8;
+
+        /* 境界候補: 4小節グリッド上、両端から8小節以上 */
+        typedef struct { int b; double score; } Cand;
+        int ncand = 0;
+        Cand *cands = malloc(sizeof(Cand) * (size_t)(m_count / 4 + 1));
+        if (cands) {
+            for (int b = 8; b <= m_count - 8; b += 4) {
+                double before = gb_avg(dens, b - 4, b);
+                double after = gb_avg(dens, b, b + 4);
+                double score = fabs(after - before) / (mean + 1e-9);
+                /* 空小節明け（直前がほぼ無音で、明けて密度が
+                 * 戻る）は強い境界として加点する */
+                if (dens[b - 1] <= 0.05 * mean &&
+                    after >= 0.5 * mean)
+                    score += 1.0;
+                cands[ncand].b = b;
+                cands[ncand].score = score;
+                ncand++;
+            }
+            /* スコア降順に貪欲選択（最低8小節間隔） */
+            for (int i = 0; i < ncand; i++)
+                for (int j = i + 1; j < ncand; j++)
+                    if (cands[j].score > cands[i].score) {
+                        Cand t = cands[i]; cands[i] = cands[j];
+                        cands[j] = t;
+                    }
+            for (int i = 0; i < ncand && nb < desired - 1; i++) {
+                if (cands[i].score < 0.30) break;
+                int ok = 1;
+                for (int k = 0; k < nb; k++)
+                    if (abs(cands[i].b - bounds[k]) < 8) ok = 0;
+                if (ok) bounds[nb++] = cands[i].b;
+            }
+            free(cands);
+        }
+        /* 単調な譜面／候補不足のフォールバック: 最も大きな
+         * 空白区間を等間隔に割って区間数を補う */
+        while (nb < desired - 1) {
+            qsort(bounds, (size_t)nb, sizeof(int), gb_int_cmp);
+            int best_lo = 0, best_hi = m_count, best_gap = 0;
+            int prev = 0;
+            for (int k = 0; k <= nb; k++) {
+                int cur = k < nb ? bounds[k] : m_count;
+                if (cur - prev > best_gap) {
+                    best_gap = cur - prev;
+                    best_lo = prev;
+                    best_hi = cur;
+                }
+                prev = cur;
+            }
+            if (best_gap < 16) break;
+            int mid = (best_lo + best_hi) / 2;
+            int split = (mid + 2) / 4 * 4;   /* 4小節グリッドへ */
+            if (split < best_lo + 8) split = best_lo + 8;
+            if (split > best_hi - 8) split = best_hi - 8;
+            split = split / 4 * 4;
+            if (split < best_lo + 8 || split > best_hi - 8) break;
+            bounds[nb++] = split;
+        }
+    }
+    qsort(bounds, (size_t)nb, sizeof(int), gb_int_cmp);
+
+    int ns = 0;
+    int prev = 0;
+    for (int k = 0; k <= nb; k++) {
+        int cur = k < nb ? bounds[k] : m_count;
+        sections[ns].start = prev;
+        sections[ns].len = cur - prev;
+        sections[ns].avg = gb_avg(dens, prev, cur);
+        sections[ns].label = -1;
+        ns++;
+        prev = cur;
+    }
+    free(bounds);
+
+    /* label: 平均密度が近い（比 0.8〜1.25）区間同士で再利用 */
+    double reps[16];
+    int nrep = 0;
+    for (int i = 0; i < ns; i++) {
+        int label = -1;
+        for (int r = 0; r < nrep; r++) {
+            double a = sections[i].avg, b = reps[r];
+            if (a <= 0.05 * mean && b <= 0.05 * mean) { label = r; break; }
+            if (b > 0.0) {
+                double ratio = a / b;
+                if (ratio >= 0.8 && ratio <= 1.25) { label = r; break; }
+            }
+        }
+        if (label < 0 && nrep < 16) {
+            label = nrep;
+            reps[nrep++] = sections[i].avg;
+        }
+        sections[i].label = label < 0 ? 0 : label;
+    }
+    return ns;
+}
+
+/* nokick（密度急落区間）推定。件数を返す（最大 max 件） */
+static int gb_estimate_nokick(const double *dens, int m_count,
+                              double mean, GbNokick *out, int max)
+{
+    int n = 0;
+    for (int m = 4; m < m_count && n < max; m++) {
+        double ref = gb_avg(dens, m - 4, m);
+        if (ref < 0.4 * mean) continue;      /* 元々静かな所は対象外 */
+        if (dens[m] > 0.3 * ref) continue;
+        int e = m;
+        while (e < m_count && dens[e] <= 0.3 * ref) e++;
+        if (e - m < 2) continue;             /* 2小節以上のみ */
+        double run_avg = gb_avg(dens, m, e);
+        int rise = 0;
+        if (e < m_count) {
+            int to = e + 4 < m_count ? e + 4 : m_count;
+            double next = gb_avg(dens, e, to);
+            if (next >= 0.8 * ref ||
+                (next >= 0.4 * ref && next > 1.5 * run_avg))
+                rise = 1;
+        }
+        out[n].start = m;
+        out[n].len = e - m;
+        out[n].rise = rise;
+        n++;
+        m = e - 1;   /* 区間の続きは再判定しない */
+    }
+    return n;
+}
+
+/* 時刻 t の拍位置（4/4前提の近似: 小節内位置を4拍に換算） */
+static double gb_beat_at(const BmsChart *c, double t)
+{
+    int m = gb_measure_at(c, t);
+    double start = c->measure_start_ms[m];
+    double dur = c->measure_start_ms[m + 1] - start;
+    if (dur <= 0.0) return m * 4.0;
+    return m * 4.0 + (t - start) / dur * 4.0;
+}
+
+/* rolls（セクション境界直前の細かい連打）推定。
+ * onsets は重複除去済み発音時刻（昇順）。件数を返す */
+static int gb_estimate_rolls(const BmsChart *c,
+                             const GbSection *sections, int ns,
+                             const double *onsets, int n_onsets,
+                             GbRoll *out, int max)
+{
+    int n = 0;
+    for (int s = 1; s < ns && n < max; s++) {
+        int b = sections[s].start;
+        if (b < 2 || b >= c->measure_count) continue;
+        double win_lo = c->measure_start_ms[b - 2];
+        double win_hi = c->measure_start_ms[b];
+        /* 窓内の発音の添字範囲 */
+        int i0 = 0;
+        while (i0 < n_onsets && onsets[i0] < win_lo) i0++;
+        int i1 = i0;
+        while (i1 < n_onsets && onsets[i1] < win_hi) i1++;
+        /* 発音間隔（拍単位）が 8分相当以下で連続する区間を探す */
+        int i = i0;
+        while (i + 1 < i1 && n < max) {
+            int j = i;
+            int n16 = 0;
+            while (j + 1 < i1) {
+                int m = gb_measure_at(c, onsets[j]);
+                double dur = c->measure_start_ms[m + 1] -
+                             c->measure_start_ms[m];
+                if (dur <= 0.0) break;
+                double beats = (onsets[j + 1] - onsets[j]) /
+                               (dur / 4.0);
+                if (beats > 0.55) break;
+                if (beats <= 0.30) n16++;
+                j++;
+            }
+            int intervals = j - i;
+            int per = 0;
+            if (intervals >= 6 && n16 * 2 >= intervals) per = 4;
+            else if (intervals >= 8) per = 2;
+            if (per) {
+                double beat = gb_beat_at(c, onsets[i]);
+                double len = gb_beat_at(c, onsets[j]) - beat +
+                             1.0 / per;   /* 最後の1打分を足す */
+                /* 拍の1/4単位に丸める */
+                beat = floor(beat * 4.0 + 0.5) / 4.0;
+                len = floor(len * 4.0 + 0.5) / 4.0;
+                if (len < 0.25) len = 0.25;
+                int dup = 0;
+                for (int k = 0; k < n; k++)
+                    if (beat < out[k].beat + out[k].len &&
+                        out[k].beat < beat + len)
+                        dup = 1;
+                if (!dup) {
+                    out[n].beat = beat;
+                    out[n].len = len;
+                    out[n].per = per;
+                    n++;
+                }
+                i = j + 1;
+            } else {
+                i++;
+            }
+        }
+    }
+    return n;
+}
+
+/* 主 BPM: テンポ区間のうち演奏時間が最長の BPM（同じ BPM の
+ * 区間は合算する。初期 BPM とは限らない） */
+static double gb_main_bpm(const BmsChart *c)
+{
+    if (!c->tempo || c->tempo_count <= 0) return c->bpm;
+    double best_bpm = c->tempo[0].bpm, best_dur = -1.0;
+    for (int i = 0; i < c->tempo_count; i++) {
+        double bpm = c->tempo[i].bpm;
+        int seen = 0;
+        for (int k = 0; k < i; k++)
+            if (fabs(c->tempo[k].bpm - bpm) < 0.01) seen = 1;
+        if (seen) continue;
+        double total = 0.0;
+        for (int k = 0; k < c->tempo_count; k++) {
+            if (fabs(c->tempo[k].bpm - bpm) >= 0.01) continue;
+            double from = c->tempo[k].time_ms;
+            double to = k + 1 < c->tempo_count
+                      ? c->tempo[k + 1].time_ms : c->duration_ms;
+            if (to > from) total += to - from;
+        }
+        if (total > best_dur) { best_dur = total; best_bpm = bpm; }
+    }
+    return best_bpm;
+}
+
+char *fuekey169_chart_genbga_json(const char *chart_path)
+{
+    if (!chart_path) return NULL;
+    char err[128];
+    BmsChart *c = chart_load(chart_path, err, sizeof err);
+    if (!c) return NULL;
+
+    char title[1024], artist[1024], genre[1024];
+    text_to_utf8(c->title, title, sizeof title);
+    text_to_utf8(c->artist, artist, sizeof artist);
+    text_to_utf8(c->genre, genre, sizeof genre);
+
+    /* seed: 譜面パス＋title＋artist の FNV-1a ハッシュから
+     * 200000..299999（生成側の乱数種。同じ譜面では安定する） */
+    unsigned long long hash = 14695981039346656037ULL;
+    const char *seed_parts[3] = { chart_path, title, artist };
+    for (int p = 0; p < 3; p++) {
+        for (const unsigned char *u =
+                 (const unsigned char *)seed_parts[p]; *u; u++) {
+            hash ^= *u;
+            hash *= 1099511628211ULL;
+        }
+        hash ^= 0xffu;   /* 部品の区切り */
+        hash *= 1099511628211ULL;
+    }
+    int seed = 200000 + (int)(hash % 100000ULL);
+
+    /* 発音時刻（notes＋bgm）を統合し、ms 丸めで重複除去する */
+    int n_raw = c->note_count + c->bgm_count;
+    double *times = malloc(sizeof(double) * (size_t)(n_raw > 0 ? n_raw : 1));
+    if (!times) { bms_free(c); return NULL; }
+    int nt = 0;
+    for (int i = 0; i < c->note_count; i++) times[nt++] = c->notes[i].time_ms;
+    for (int i = 0; i < c->bgm_count; i++) times[nt++] = c->bgm[i].time_ms;
+    qsort(times, (size_t)nt, sizeof(double), gb_double_cmp);
+    int n_onsets = 0;
+    long long prev_ms = -1;
+    for (int i = 0; i < nt; i++) {
+        long long ms = (long long)floor(times[i] + 0.5);
+        if (ms < 0) ms = 0;
+        if (ms == prev_ms) continue;
+        prev_ms = ms;
+        times[n_onsets++] = (double)ms;
+    }
+
+    /* 小節ごとの密度（同時押しの追加分は半分の重み） */
+    int m_count = c->measure_count;
+    double *dens = NULL;
+    double mean = 0.0;
+    GbSection *sections = NULL;
+    int ns = 0;
+    GbNokick nokick[32];
+    int n_nokick = 0;
+    GbRoll rolls[32];
+    int n_rolls = 0;
+    if (m_count > 0 && c->measure_start_ms) {
+        dens = calloc((size_t)m_count, sizeof(double));
+        double *raw = calloc((size_t)m_count, sizeof(double));
+        double *uniq = calloc((size_t)m_count, sizeof(double));
+        sections = malloc(sizeof(GbSection) *
+                          (size_t)(m_count / 8 + 2));
+        if (dens && raw && uniq && sections) {
+            for (int i = 0; i < c->note_count; i++)
+                raw[gb_measure_at(c, c->notes[i].time_ms)] += 1.0;
+            for (int i = 0; i < c->bgm_count; i++)
+                raw[gb_measure_at(c, c->bgm[i].time_ms)] += 1.0;
+            for (int i = 0; i < n_onsets; i++)
+                uniq[gb_measure_at(c, times[i])] += 1.0;
+            /* 小節長の中央値（極端に短い小節の補正用） */
+            double *durs = malloc(sizeof(double) * (size_t)m_count);
+            double median_dur = 0.0;
+            if (durs) {
+                int nd = 0;
+                for (int m = 0; m < m_count; m++) {
+                    double d = c->measure_start_ms[m + 1] -
+                               c->measure_start_ms[m];
+                    if (d > 0.0) durs[nd++] = d;
+                }
+                if (nd > 0) {
+                    qsort(durs, (size_t)nd, sizeof(double),
+                          gb_double_cmp);
+                    median_dur = durs[nd / 2];
+                }
+                free(durs);
+            }
+            for (int m = 0; m < m_count; m++) {
+                double d = uniq[m] + 0.5 * (raw[m] - uniq[m]);
+                double dur = c->measure_start_ms[m + 1] -
+                             c->measure_start_ms[m];
+                /* 極端に短い小節（中央値の半分未満）だけ
+                 * 時間密度で補正する（上限3倍） */
+                if (median_dur > 0.0 && dur > 0.0 &&
+                    dur < 0.5 * median_dur) {
+                    double f = 0.5 * median_dur / dur;
+                    if (f > 3.0) f = 3.0;
+                    d *= f;
+                }
+                dens[m] = d;
+                mean += d;
+            }
+            mean /= (double)m_count;
+            ns = gb_estimate_sections(dens, m_count, mean, sections);
+            n_nokick = gb_estimate_nokick(dens, m_count, mean,
+                                          nokick, 32);
+            n_rolls = gb_estimate_rolls(c, sections, ns, times,
+                                        n_onsets, rolls, 32);
+        }
+        free(raw);
+        free(uniq);
+    }
+
+    /* stagefile: 実在すれば絶対パス、無ければ空 */
+    char stagefile[4096] = "";
+    if (c->stagefile[0]) {
+        char path[1400];
+        if (c->stagefile[0] == '/')
+            snprintf(path, sizeof path, "%s", c->stagefile);
+        else
+            snprintf(path, sizeof path, "%s/%s", c->dir, c->stagefile);
+        if (file_exists(path)) {
+            char resolved[4096];   /* realpath は PATH_MAX 必須 */
+            if (realpath(path, resolved))
+                snprintf(stagefile, sizeof stagefile, "%s", resolved);
+            else
+                snprintf(stagefile, sizeof stagefile, "%s", path);
+        }
+    }
+
+    GbStr s;
+    memset(&s, 0, sizeof s);
+    gb_puts(&s, "{\"title\":");
+    gb_json_string(&s, title);
+    gb_puts(&s, ",\"artist\":");
+    gb_json_string(&s, artist);
+    gb_puts(&s, ",\"genre\":");
+    gb_json_string(&s, genre);
+    gb_puts(&s, ",\"bpm\":");
+    gb_number(&s, gb_main_bpm(c));
+    gb_printf(&s, ",\"durationMs\":%lld",
+              (long long)floor(c->duration_ms + 0.5));
+    /* endMs: リザルト遷移時刻（最終小節終端＋最終小節長。
+     * player.c の finished 条件と同じ）。生成映像の outro
+     * （曲情報表示）をこの時刻まで描き続けるため */
+    {
+        double last_measure_ms = c->duration_ms;
+        if (c->measure_count > 0 && c->measure_start_ms)
+            last_measure_ms = c->duration_ms -
+                c->measure_start_ms[c->measure_count - 1];
+        if (last_measure_ms < 0.0) last_measure_ms = 0.0;
+        gb_printf(&s, ",\"endMs\":%lld",
+                  (long long)floor(c->duration_ms +
+                                   last_measure_ms + 0.5));
+    }
+    gb_puts(&s, ",\"stagefile\":");
+    gb_json_string(&s, stagefile);
+    gb_printf(&s, ",\"hasBaseBga\":%d,\"seed\":%d,\"onsetsMs\":[",
+              chart_has_base_bga_loaded(c), seed);
+    /* onsetsMs は上限 20000 件（超えたら等間隔に間引く） */
+    int stride = n_onsets > 20000 ? (n_onsets + 19999) / 20000 : 1;
+    int first = 1;
+    for (int i = 0; i < n_onsets; i += stride) {
+        if (!first) gb_puts(&s, ",");
+        first = 0;
+        gb_printf(&s, "%lld", (long long)times[i]);
+    }
+    gb_puts(&s, "],\"structure\":{\"sections\":[");
+    for (int i = 0; i < ns; i++) {
+        if (i) gb_puts(&s, ",");
+        gb_printf(&s, "{\"start\":%d,\"len\":%d,\"label\":%d}",
+                  sections[i].start, sections[i].len,
+                  sections[i].label);
+    }
+    gb_puts(&s, "],\"rhythm\":{\"nokick\":[");
+    for (int i = 0; i < n_nokick; i++) {
+        if (i) gb_puts(&s, ",");
+        gb_printf(&s, "{\"start\":%d,\"len\":%d,\"trend\":\"%s\"}",
+                  nokick[i].start, nokick[i].len,
+                  nokick[i].rise ? "rise" : "decay");
+    }
+    gb_puts(&s, "],\"rolls\":[");
+    for (int i = 0; i < n_rolls; i++) {
+        if (i) gb_puts(&s, ",");
+        gb_puts(&s, "{\"beat\":");
+        gb_number(&s, rolls[i].beat);
+        gb_puts(&s, ",\"len\":");
+        gb_number(&s, rolls[i].len);
+        gb_printf(&s, ",\"per\":%d}", rolls[i].per);
+    }
+    gb_puts(&s, "]},\"groups\":[");
+    /* groups: 同じ label・同じ長さのセクションが複数あれば
+     * 開始小節一覧（初出順） */
+    int gfirst = 1;
+    for (int i = 0; i < ns; i++) {
+        int count = 0, seen_before = 0;
+        for (int k = 0; k < ns; k++) {
+            if (sections[k].label == sections[i].label &&
+                sections[k].len == sections[i].len) {
+                count++;
+                if (k < i) seen_before = 1;
+            }
+        }
+        if (count < 2 || seen_before) continue;
+        if (!gfirst) gb_puts(&s, ",");
+        gfirst = 0;
+        gb_printf(&s, "{\"kind\":\"section\",\"len\":%d,\"starts\":[",
+                  sections[i].len);
+        int sfirst = 1;
+        for (int k = 0; k < ns; k++) {
+            if (sections[k].label != sections[i].label ||
+                sections[k].len != sections[i].len) continue;
+            if (!sfirst) gb_puts(&s, ",");
+            sfirst = 0;
+            gb_printf(&s, "%d", sections[k].start);
+        }
+        gb_puts(&s, "]}");
+    }
+    gb_puts(&s, "]}}");
+
+    free(times);
+    free(dens);
+    free(sections);
+    bms_free(c);
+    if (s.oom) { free(s.buf); return NULL; }
+    return s.buf;
 }
 
 const char *fuekey169_preview_gif(const char *chart_path,

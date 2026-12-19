@@ -8,9 +8,14 @@ import SwiftUI
 struct FavoritesView: View {
     let songs: [SongItem]
     @ObservedObject var collections: CollectionsStore
+    /// 行クリックでその譜面の演奏を開始する（2026-12-19
+    /// 本人指示。お気に入りは譜面単位の登録なので、譜面選択
+    /// シートを経由せず直接プレイ画面へ推移する）
+    var onSelect: (SongItem) -> Void = { _ in }
 
     private var byPath: [String: SongItem] {
-        Dictionary(uniqueKeysWithValues: songs.map { ($0.id, $0) })
+        Dictionary(songs.map { ($0.id, $0) },
+                   uniquingKeysWith: { first, _ in first })
     }
 
     var body: some View {
@@ -37,6 +42,11 @@ struct FavoritesView: View {
                             FavoriteRow(number: i + 1,
                                         path: path,
                                         song: byPath[path],
+                                        onSelect: {
+                                            if let song = byPath[path] {
+                                                onSelect(song)
+                                            }
+                                        },
                                         onRemove: {
                                             collections.toggleFavorite(path)
                                         })
@@ -61,6 +71,7 @@ private struct FavoriteRow: View {
     let number: Int
     let path: String
     let song: SongItem?
+    var onSelect: () -> Void = {}
     var onRemove: () -> Void = {}
 
     private let ink = Color.juiceInk
@@ -113,7 +124,12 @@ private struct FavoriteRow: View {
         }
         .padding(.vertical, 14)
         .padding(.horizontal, 10)
+        .contentShape(Rectangle())
         .juiceHoverRow()
+        .onTapGesture {
+            // ライブラリに無い譜面（song == nil）は開始できない
+            if song != nil { onSelect() }
+        }
     }
 
     private var fallbackTitle: String {

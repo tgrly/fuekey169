@@ -3,15 +3,34 @@ import SwiftUI
 /// プレイリスト画面 — Juice B（Editorial）準拠。
 /// 一覧 → 中身の2階層。どちらも編集番号リストで、
 /// 中身では並び替え（↑↓）と削除ができる。
+/// 中身の「再生」ボタン／行クリックで連続再生を開始し、
+/// タイトルのダブルクリックで名前を変更できる。
 struct PlaylistsView: View {
     let songs: [SongItem]
     @ObservedObject var collections: CollectionsStore
+    /// 開いているプレイリスト名（LibraryStore が正本。プレイから
+    /// 戻ったときに詳細画面へ復帰するため、画面遷移で消える
+    /// @State には置かない）
+    @Binding var selected: String?
+    /// 連続再生の開始（再生可能な曲だけのキューと開始位置を
+    /// LibraryView → RootView へ渡す）
+    var onPlayQueue: ([SongItem], Int) -> Void = { _, _ in }
 
-    @State private var selected: String?
     @State private var entries: [PlaylistEntryItem] = []
     @State private var counts: [String: Int] = [:]
+    /// 名前編集中のドラフト（nil = 非編集）
+    @State private var editingName: String?
+    @State private var renameFailed = false
+    @FocusState private var titleFocused: Bool
 
     private let ink = Color.juiceInk
+
+    /// 譜面パス → SongItem（行ごとの線形探索を避ける。
+    /// 構築は呼び出しごとに1回で、行数×曲数の走査にしない）
+    private var songByPath: [String: SongItem] {
+        Dictionary(songs.map { ($0.id, $0) },
+                   uniquingKeysWith: { first, _ in first })
+    }
 
     var body: some View {
         ScrollView {
@@ -29,7 +48,29 @@ struct PlaylistsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(Color.juiceBackground)
-        .onAppear(perform: refreshCounts)
+        .onAppear {
+            // プレイから戻った直後は collections が作り直されて
+            // いるため、ここで読み直してから選択状態を復元する
+            // （詳細画面へ戻れるようにする）
+            collections.refresh()
+            refreshCounts()
+            if let selected {
+                if collections.playlists.contains(selected) {
+                    entries = CoreCollections.playlistEntries(selected)
+                } else {
+                    self.selected = nil
+                }
+            }
+        }
+        .onChange(of: collections.playlists) { names in
+            refreshCounts()
+            // 開いていたプレイリストが消えていたら一覧へ戻す
+            // （名前変更時は selected を新名へ更新済みなので
+            // ここでは消えない）
+            if let selected, !names.contains(selected) {
+                self.selected = nil
+            }
+        }
     }
 
     // MARK: - 一覧
@@ -105,7 +146,11 @@ struct PlaylistsView: View {
 
     private func detailHeader(_ name: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Button(action: { selected = nil }) {
+            Button(action: {
+                editingName = nil
+                renameFailed = false
+                selected = nil
+            }) {
                 HStack(spacing: 5) {
                     MSIcon(name: "arrow_back", size: 16)
                     // 階層のルート表記は 2026-12-09 本人指示で
@@ -121,13 +166,54 @@ struct PlaylistsView: View {
             .buttonStyle(.plain)
             .juiceHover(cornerRadius: 999)
             HStack(alignment: .lastTextBaseline, spacing: 16) {
-                Text(name)
-                    .font(.system(size: 40, weight: .bold))
-                    .foregroundStyle(ink)
+                if editingName != nil {
+                    // 名前変更のインライン編集（Enter で確定、
+                    // Esc でキャンセル、フォーカスが外れたら
+                    // 確定を試みる）
+                    TextField("", text: Binding(
+                        get: { editingName ?? name },
+                        set: { editingName = $0 }))
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 40, weight: .bold))
+                        .foregroundStyle(ink)
+                        .focused($titleFocused)
+                        .onSubmit { commitRename(name) }
+                        .onExitCommand { cancelRename() }
+                        .onChange(of: titleFocused) { focused in
+                            // Esc キャンセル時はドラフトを先に
+                            // 消してあるため、ここでは何もしない
+                            if !focused { commitRename(name) }
+                        }
+                        .frame(minWidth: 240, maxWidth: 480,
+                               alignment: .leading)
+                } else {
+                    Text(name)
+                        .font(.system(size: 40, weight: .bold))
+                        .foregroundStyle(ink)
+                        .help(L("ダブルクリックで名前を変更"))
+                        .onTapGesture(count: 2) { beginRename(name) }
+                }
                 Text("\(entries.count) charts")
                     .font(.system(size: 13, weight: .regular, design: .monospaced))
                     .foregroundStyle(Color.juiceMuted)
                 Spacer()
+                Button(action: { playFrom(entryIndex: nil) }) {
+                    HStack(spacing: 6) {
+                        MSIcon(name: "play_arrow", size: 17)
+                        Text(L("再生"))
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .padding(.horizontal, 15)
+                    .padding(.vertical, 7)
+                    .background(ink)
+                    .foregroundStyle(Color.juiceOnInk)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasPlayable)
+                .opacity(hasPlayable ? 1 : 0.4)
+                .juiceHover(cornerRadius: 999)
+                .help(L("先頭から連続再生"))
                 Button(action: { deletePlaylist(name) }) {
                     HStack(spacing: 5) {
                         MSIcon(name: "delete", size: 16)
@@ -142,6 +228,11 @@ struct PlaylistsView: View {
                 .buttonStyle(.plain)
                 .juiceHover(cornerRadius: 999)
             }
+            if renameFailed {
+                Text(L("その名前は使えません（重複または不正な名前）"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.juiceDanger)
+            }
         }
     }
 
@@ -153,16 +244,18 @@ struct PlaylistsView: View {
                 .foregroundStyle(Color.juiceMuted)
                 .padding(.vertical, 40)
         } else {
+            let byPath = songByPath
             VStack(spacing: 0) {
                 ForEach(entries) { entry in
                     PlaylistEntryRow(
                         entry: entry,
-                        song: songs.first(where: { $0.id == entry.path }),
+                        song: byPath[entry.path],
                         isFirst: entry.index == 0,
                         isLast: entry.index == entries.count - 1,
                         onMoveUp: { move(name, entry.index, -1) },
                         onMoveDown: { move(name, entry.index, 1) },
-                        onRemove: { remove(name, entry.index) })
+                        onRemove: { remove(name, entry.index) },
+                        onPlay: { playFrom(entryIndex: entry.index) })
                     if entry.index < entries.count - 1 {
                         Rectangle().fill(Color.juiceHairline).frame(height: 1)
                     }
@@ -183,7 +276,72 @@ struct PlaylistsView: View {
 
     private func open(_ name: String) {
         entries = CoreCollections.playlistEntries(name)
+        editingName = nil
+        renameFailed = false
         selected = name
+    }
+
+    /// 再生可能な曲（ライブラリにある譜面）が1曲でもあるか
+    private var hasPlayable: Bool {
+        let byPath = songByPath
+        return entries.contains { byPath[$0.path] != nil }
+    }
+
+    /// 連続再生の開始。ライブラリに無い譜面はキューから外し、
+    /// クリックした行（entryIndex）から始める。entryIndex が
+    /// nil のときは先頭から
+    private func playFrom(entryIndex: Int?) {
+        var queue: [SongItem] = []
+        var start = 0
+        let byPath = songByPath
+        for entry in entries {
+            guard let song = byPath[entry.path]
+            else { continue }
+            if let entryIndex, entry.index < entryIndex {
+                start += 1
+            }
+            queue.append(song)
+        }
+        guard !queue.isEmpty else { return }
+        onPlayQueue(queue, min(start, queue.count - 1))
+    }
+
+    // MARK: - 名前変更
+
+    private func beginRename(_ name: String) {
+        renameFailed = false
+        editingName = name
+        // TextField が生成されてからフォーカスする
+        DispatchQueue.main.async { titleFocused = true }
+    }
+
+    private func cancelRename() {
+        editingName = nil
+        titleFocused = false
+    }
+
+    private func commitRename(_ oldName: String) {
+        // 削除等で詳細画面を離れていたら確定しない
+        guard let draft = editingName, selected == oldName else {
+            return
+        }
+        // フォーカス喪失時の再入で二重確定しないよう先に消す
+        editingName = nil
+        titleFocused = false
+        let newName = draft
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // 空文字と無変更は確定しない（元の名前のまま）
+        guard !newName.isEmpty, newName != oldName else { return }
+        guard CoreCollections.renamePlaylist(oldName, newName) else {
+            // 重複・不正名: 元の名前へ戻し、理由を表示する
+            renameFailed = true
+            return
+        }
+        renameFailed = false
+        collections.refresh()
+        selected = newName
+        reload(newName)
+        counts[oldName] = nil
     }
 
     private func reload(_ name: String) {
@@ -200,6 +358,11 @@ struct PlaylistsView: View {
     }
 
     private func deletePlaylist(_ name: String) {
+        // 編集中に削除された場合、フォーカス喪失で名前変更が
+        // 確定してしまわないよう先に編集を打ち切る
+        editingName = nil
+        titleFocused = false
+        renameFailed = false
         CoreCollections.deletePlaylist(name)
         selected = nil
         collections.refresh()
@@ -225,6 +388,8 @@ private struct PlaylistEntryRow: View {
     var onMoveUp: () -> Void = {}
     var onMoveDown: () -> Void = {}
     var onRemove: () -> Void = {}
+    /// 行クリックでこの曲から連続再生を開始する
+    var onPlay: () -> Void = {}
 
     private let ink = Color.juiceInk
 
@@ -285,7 +450,14 @@ private struct PlaylistEntryRow: View {
         }
         .padding(.vertical, 14)
         .padding(.horizontal, 10)
+        .contentShape(Rectangle())
         .juiceHoverRow()
+        .onTapGesture {
+            // ライブラリに無い譜面（song == nil）は開始できない。
+            // ↑↓✕ ボタンはボタン側がタップを消費するため、
+            // ここには届かない（FavoritesView と同じ作法）
+            if song != nil { onPlay() }
+        }
     }
 
     private var metaText: String {

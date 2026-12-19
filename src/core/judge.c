@@ -218,6 +218,15 @@ void judge_press(Judge *j, int lane, double pos_ms, JudgeEvent *ev)
     ev->wav_end_ms = 0.0;
     ev->add_count = 0;
 
+    /* 全ノートの判定が確定した後の押下は完全な無反応にする。
+     * 判定表示・カウント・コンボ・ゲージだけでなく、キー音と
+     * ゴーストも鳴らさない。レーン点灯は呼び出し側の視覚反応
+     * として残る。リワインドで judged が巻き戻れば通常どおり
+     * 反応する。最後のノートが LN 保持中なら judged はまだ
+     * note_count に達していないため、従来どおり処理される */
+    if (j->chart->note_count > 0 &&
+        j->judged >= j->chart->note_count) return;
+
     /* ラウンドCU: 不可視オブジェクト（ゴースト）の発音。その
      * レーンの押下位置から BAD 窓内にある未発火ゴーストのうち、
      * 最も近いもの（同時刻に重なったものはまとめて）を鳴らす。

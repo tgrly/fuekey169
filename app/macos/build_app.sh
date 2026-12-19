@@ -174,6 +174,24 @@ if [ -x "$LOGOGEN_RT/bin/python3" ]; then
 else
     echo "WARNING: logogen-runtime not found at $LOGOGEN_RT (logo generation will rely on external resolution)"
 fi
+# zidoeizo 生成映像（BGA 無し譜面用）の同梱。JS 本体（無改変）＋
+# ホストスクリプト＋フォント32書体を Resources/zidoeizo/ 配下へ入れる。
+# 実行時の解決は ZidoeizoResources（環境変数 → 同梱 → 開発ツリー）
+mkdir -p "$APP/Contents/Resources/zidoeizo/js" \
+         "$APP/Contents/Resources/zidoeizo/fonts"
+cp "../../tools/zidoeizo/host.js" \
+   "$APP/Contents/Resources/zidoeizo/host.js"
+cp ../../tools/zidoeizo/js/*.js "$APP/Contents/Resources/zidoeizo/js/"
+# フォントはリポジトリに含まれない（.gitignore 対象）。
+# 新規 clone からのビルドでも止まらないよう、無ければ警告して
+# 続行する（その場合、生成映像はフォント未登録で無効化される）
+if ls ../../assets/fonts/gb/*.ttf >/dev/null 2>&1; then
+    cp ../../assets/fonts/gb/*.ttf "$APP/Contents/Resources/zidoeizo/fonts/"
+    echo "bundled: zidoeizo js + host.js + fonts"
+else
+    echo "WARNING: assets/fonts/gb not found (zidoeizo fonts not bundled)"
+fi
+
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 echo "== bundle SDL2 (from $SDL_PREFIX)"

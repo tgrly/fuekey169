@@ -306,6 +306,60 @@ int main(int argc, char **argv)
     playlist_sort(&pl, PL_SORT_TITLE);
     CHECK(pl.count == 2, "playlist_sort keeps count");
     playlist_free(&pl);
+
+    /* ---- 5b. playlist: 名前変更 ---- */
+    {
+        /* 前回実行の残りがあっても結果が変わらないよう掃除する */
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/RENAMED TEST", pldir);
+        remove(p);
+        char other[64] = "";
+        CHECK(playlist_create(&set, pldir, other, sizeof(other)) == 1,
+              "playlist_create (rename dup target) -> '%s'", other);
+        /* 重複名への改名は拒否され、元のファイルは残る */
+        CHECK(playlist_rename(&set, pldir, plname, other) == 0,
+              "playlist_rename to existing name rejected");
+        /* 不正名（パス区切り・先頭ドット・空）への改名は拒否 */
+        CHECK(playlist_rename(&set, pldir, plname, "a/b") == 0,
+              "playlist_rename to path-like name rejected");
+        CHECK(playlist_rename(&set, pldir, plname, ".hidden") == 0,
+              "playlist_rename to dot name rejected");
+        CHECK(playlist_rename(&set, pldir, plname, "") == 0,
+              "playlist_rename to empty name rejected");
+        /* 存在しないプレイリストの改名は拒否 */
+        CHECK(playlist_rename(&set, pldir, "NO SUCH PLAYLIST",
+                              "RENAMED TEST") == 0,
+              "playlist_rename of missing playlist rejected");
+        /* 同名への改名は成功扱い */
+        CHECK(playlist_rename(&set, pldir, plname, plname) == 1,
+              "playlist_rename to same name ok");
+        /* 成功: 改名後も中身（順序含む）が残り、一覧に反映される */
+        CHECK(playlist_rename(&set, pldir, plname, "RENAMED TEST") == 1,
+              "playlist_rename ok");
+        int in_set = 0, old_in_set = 0;
+        for (int i = 0; i < set.count; i++) {
+            if (strcmp(set.names[i], "RENAMED TEST") == 0) in_set = 1;
+            if (strcmp(set.names[i], plname) == 0) old_in_set = 1;
+        }
+        CHECK(in_set && !old_in_set,
+              "playlist set reflects rename (new=%d old=%d)",
+              in_set, old_in_set);
+        memset(&pl, 0, sizeof(pl));
+        CHECK(playlist_load(&pl, pldir, "RENAMED TEST") == 1,
+              "playlist_load (renamed)");
+        CHECK(pl.count == 2, "renamed playlist keeps entries == 2 (%d)",
+              pl.count);
+        CHECK(pl.count == 2 &&
+              strcmp(pl.entries[0].path, first_path) == 0 &&
+              strcmp(pl.entries[1].path, second_path) == 0,
+              "renamed playlist contents preserved");
+        playlist_free(&pl);
+        /* 掃除: 次回実行に残さない */
+        snprintf(p, sizeof(p), "%s/RENAMED TEST", pldir);
+        remove(p);
+        snprintf(p, sizeof(p), "%s/%s", pldir, other);
+        remove(p);
+    }
     playlist_set_free(&set);
 
     library_free(&lib);

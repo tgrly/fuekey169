@@ -54,7 +54,16 @@ let package = Package(
         .executableTarget(
             name: "FUEKEY169",
             dependencies: ["CFuekeyCore"],
-            path: "Sources/FUEKEY169"
+            path: "Sources/FUEKEY169",
+            linkerSettings: [
+                // zidoeizo 生成映像（ZidoeizoEngine / ZidoeizoCanvas）用
+                .linkedFramework("JavaScriptCore"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreVideo"),
+                .linkedFramework("CoreText"),
+                .linkedFramework("ImageIO")
+            ]
         )
     ]
 )

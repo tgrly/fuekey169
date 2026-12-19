@@ -14,6 +14,11 @@ struct PlayView: View {
     var session: PlaySession?
     var onFinished: (PlayResultData) -> Void = { _ in }
     var onAborted: () -> Void = {}
+    /// セッション未生成（次曲プリロード完了待ち）の
+    /// キャンセル。待ちが長引いても操作不能にならないよう、
+    /// 中止ボタンと Esc の両方から呼べるようにする
+    var onCancelPending: () -> Void = {}
+    @State private var escMonitor: Any?
 
     var body: some View {
         if let session {
@@ -22,7 +27,23 @@ struct PlayView: View {
                             onAborted: onAborted)
         } else {
             PlayGuideView(song: song, autoplay: false,
-                          status: .preparing, session: nil)
+                          status: .preparing, session: nil,
+                          onCancel: onCancelPending)
+                .onAppear {
+                    escMonitor = NSEvent.addLocalMonitorForEvents(
+                        matching: .keyDown) { event in
+                        if event.keyCode == 53 { // Escape
+                            onCancelPending()
+                        }
+                        return event
+                    }
+                }
+                .onDisappear {
+                    if let escMonitor {
+                        NSEvent.removeMonitor(escMonitor)
+                    }
+                    escMonitor = nil
+                }
         }
     }
 }
@@ -52,10 +73,21 @@ private struct PlaySessionView: View {
         PlayGuideView(song: song, autoplay: session.autoplay,
                       status: status, session: session)
             .onAppear {
-                if session.phase == .idle {
+                switch session.phase {
+                case .idle:
                     session.startLoading()
-                } else if session.phase == .ready {
+                case .ready:
                     session.beginPlay()
+                case .finished:
+                    if let r = session.result { onFinished(r) }
+                case .aborted, .cancelled, .failed:
+                    // ロード開始が同期的に失敗した場合（次曲
+                    // ロード等）は onChange が発火しないため、
+                    // 表示時点で既に終端フェーズならここで
+                    // 遷移させる（取り残し防止）
+                    onAborted()
+                case .loading, .playing:
+                    break
                 }
                 syncEscMonitor()
             }
@@ -115,6 +147,8 @@ private struct PlayGuideView: View {
     let autoplay: Bool
     let status: Status
     var session: PlaySession?
+    /// セッションなし（開始保留中）の中止
+    var onCancel: (() -> Void)?
 
     private let ink = Color.juiceInk
 
@@ -148,6 +182,23 @@ private struct PlayGuideView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(Color.juiceMuted)
                 .lineSpacing(4)
+
+            if session == nil, let onCancel {
+                Button(action: onCancel) {
+                    HStack(spacing: 7) {
+                        MSIcon(name: "stop", size: 17)
+                        Text(L("読み込みをキャンセル"))
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 9)
+                }
+                .buttonStyle(.plain)
+                .background(Color.juiceSurface)
+                .foregroundStyle(ink)
+                .clipShape(Capsule())
+                .juiceHover(cornerRadius: 999)
+            }
 
             if let session {
                 Button(action: {

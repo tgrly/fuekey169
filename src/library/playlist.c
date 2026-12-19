@@ -291,6 +291,55 @@ void playlist_sort(Playlist *pl, int mode)
     qsort(pl->entries, (size_t)pl->count, sizeof(PlaylistEntry), entry_cmp);
 }
 
+int playlist_rename(PlaylistSet *set, const char *dir,
+                    const char *old_name, const char *new_name)
+{
+    if (!set || !dir || !dir[0]) return 0;
+    if (!playlist_name_valid(old_name)) return 0;
+    if (!playlist_name_valid(new_name)) return 0;
+
+    /* パスが切り詰められる長さでは改名しない（意図しない
+     * 短いパスへの rename を防ぐ） */
+    if (strlen(dir) + 1 + strlen(old_name) >= PLAYLIST_PATH_LEN ||
+        strlen(dir) + 1 + strlen(new_name) >= PLAYLIST_PATH_LEN)
+        return 0;
+    char old_path[PLAYLIST_PATH_LEN], new_path[PLAYLIST_PATH_LEN];
+    join_path(old_path, sizeof(old_path), dir, old_name);
+    join_path(new_path, sizeof(new_path), dir, new_name);
+
+    struct stat st_old;
+    if (stat(old_path, &st_old) != 0 || !S_ISREG(st_old.st_mode))
+        return 0;   /* 改名元が無い */
+
+    if (strcmp(old_name, new_name) == 0) {
+        playlist_set_scan(set, dir);
+        return 1;   /* 同名は成功扱い（何もしない） */
+    }
+
+    /* 既存名との重複は拒否する。playlist_create と同じく大文字
+     * 小文字違いも重複とみなすが、old_name 自身との大文字小文字
+     * 違いだけの改名（"foo" -> "Foo"）は許す */
+    for (int i = 0; i < set->count; i++) {
+        if (strcasecmp(set->names[i], new_name) == 0 &&
+            strcmp(set->names[i], old_name) != 0)
+            return 0;
+    }
+    /* set が古くて一覧に無くても、改名先に実ファイルがあれば
+     * rename(2) で上書きしてしまうため拒否する。大文字小文字を
+     * 区別しないファイルシステムでの大文字小文字違いだけの改名は
+     * 改名先が改名元自身（同一 inode）を指すので、その場合だけ許す */
+    struct stat st_new;
+    if (stat(new_path, &st_new) == 0) {
+        if (st_new.st_dev != st_old.st_dev ||
+            st_new.st_ino != st_old.st_ino)
+            return 0;
+    }
+
+    if (rename(old_path, new_path) != 0) return 0;
+    playlist_set_scan(set, dir);
+    return 1;
+}
+
 int playlist_create(PlaylistSet *set, const char *dir,
                     char *out_name, size_t out_size)
 {

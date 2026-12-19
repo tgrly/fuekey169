@@ -287,6 +287,38 @@ int    sound_clock_guard_check(SoundClockGuard *g, uint64_t clock_frames,
 int  bank_load(SoundBank *bank, const BmsChart *chart, char *err, size_t err_size);
 void bank_free(SoundBank *bank);
 
+/* 次曲プリロード（プレイリスト連続再生用）: chart の定義済み音源を
+ * 全件、分割読み込みの1ファイル経路（QOA ディスクキャッシュ読み →
+ * デコード → QOA 化 → キャッシュ書き）で一度ずつ処理して即破棄し、
+ * QOA ディスクキャッシュと OS ページキャッシュを温める。次曲の
+ * bank_load が分割読み込みに倒れる譜面では、デコード＋エンコードが
+ * キャッシュ読みに置き換わる（全量ロードに倒れる譜面ではキャッシュ
+ * は使われず、ページキャッシュ温めだけが効く）。
+ *
+ * 演奏中のバックグラウンドスレッドから呼ぶ前提で、演奏中セッション
+ * には一切触れない:
+ *   - SoundBank を作らない（サンプルは1件ずつ確保・解放するので
+ *     常駐量は単一ファイル分だけ。bank_free も呼ばないため
+ *     mixer_stop_all で演奏中のボイスを止めることもない）
+ *   - g_snd_live / mixer 統計 / g_snd_stream_miss を更新しない
+ *   - load_progress（miyoo_load_progress_cb）を通知しない
+ *   - ストリーミング判定もワーカースレッド起動もしない（全件を
+ *     呼び出しスレッドで同期デコードする。初期ウィンドウ分だけ
+ *     温める分割読み込み経路より温め範囲が広く、ワーカー競合も無い）
+ * 個別音源の失敗（ファイル不在等）は bank_load と同じく致命傷に
+ * せず数えるだけ。戻り値は温められた音源数（キャッシュヒット
+ * 含む）。chart が NULL のときだけ -1。defined_out / failed_out が
+ * 非 NULL なら定義数と失敗数を書く */
+int  bank_load_preload(const BmsChart *chart, int *defined_out,
+                       int *failed_out);
+
+/* 実行中の bank_load_preload をファイル単位で早期中断させる
+ * （任意スレッドから呼んでよい）。連続再生を中断して別曲を
+ * ロードする際に、低優先度プリロードの完了待ちで前面ロードが
+ * 待たされるのを防ぐ。次回 bank_load_preload 開始時に解除される */
+void bank_preload_cancel(void);
+int  bank_preload_cancelled(void);
+
 /* バンク内の常駐済み PCM16 サンプルを、その場で ADPCM ステレオ
  * （L=R=元のモノラル）へ変換する（検証フック FUEKEY_SND_ADPCM_TEST
  * と selftest 専用。通常の譜面読み込みでは呼ばれない）。

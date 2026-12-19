@@ -102,6 +102,53 @@ void game_set_judge_y_offset(GameSession *gs, int offset_px);
 void game_set_hs_config(GameSession *gs, int hs_mode,
                         int display_time_ms);
 
+/* 生成映像（config の gen_bga、既定 ON）をセッションへ渡す
+ * （game_start / game_begin_load の前に呼ぶ。キーコンフィグと
+ * 同様に保持される。未呼び出しの場合は既定の ON） */
+void game_set_gen_bga(GameSession *gs, int on);
+
+/* プレイ動画（config の play_movie、既定 ON）をセッションへ
+ * 渡す（game_start / game_begin_load の前に呼ぶ。保持される。
+ * OFF では動画 BGA のデコーダを開かず黒表示。静止画 BGA と
+ * 生成映像は影響しない） */
+void game_set_play_movie(GameSession *gs, int on);
+
+/* FAST/SLOW 表示（config の show_fast_slow、既定 ON）を
+ * セッションへ渡す（同上） */
+void game_set_show_fast_slow(GameSession *gs, int on);
+
+/* 次にロードする譜面用の生成映像（リアルタイム描画）設定。
+ * BGA 無し譜面への疑似・土台 BGA ライブ注入用で、フレーム
+ * 生成はシェル側の担当。enable かつ gen_bga が ON の場合、
+ * game_finish_load で bga_inject_genbga_live(w, h) を試みる。
+ * 設定は game_begin_load の初期化をまたいで保持され、1回分
+ * のロードで消費される（finish の注入試行後に enable が
+ * 解除されるため、リトライ時は改めて設定すること）。
+ * 読み込めた土台 BGA がある譜面では注入されない。
+ * enable=0 または w/h が不正（0 以下・1920 超）で無効化。
+ * フレーム受け渡し用ステージングバッファ（w×h RGBA32）は
+ * この設定で確保され、消費後も演奏中は保持される */
+void game_set_genbga_live(GameSession *gs, int enable, int w, int h);
+
+/* 生成映像フレーム（RGBA32、1 行 pitch バイト）を、対象
+ * 譜面時刻 target_ms 付きで渡す。任意スレッドから呼んで
+ * よい。SDL ミューテックス下で時刻付きキューへコピーされ、
+ * game_tick が描画前に譜面位置へ最も近いフレームを選んで
+ * surf/テクスチャへ反映する（先読み描画でも拍頭の切り替え
+ * が拍に合う）。設定済み寸法と一致しないフレーム、
+ * pitch < w*4、rgba が NULL の場合は無視される */
+void game_genbga_push_frame(GameSession *gs, const unsigned char *rgba,
+                            int w, int h, int pitch, double target_ms);
+
+/* 積まれている生成映像フレームを捨てる（リワインド時）。
+ * 任意スレッドから呼んでよい */
+void game_genbga_clear_frames(GameSession *gs);
+
+/* 現在の譜面位置 ms（ミューテックス下で読む。任意スレッド
+ * から呼んでよい）。開始前・リードイン中は負値になる。
+ * gs が NULL の場合は負値を返す */
+double game_pos_ms(GameSession *gs);
+
 /* 演奏を開始する。margin_mode は config の bga_margin_mode（0..4）。
  * header_mode は config の header_mode（0=A（消す）/ 1=B（移す））。
  * hispeed は config の hispeed（0.25〜4.0）。master_volume は config の
@@ -202,6 +249,10 @@ int game_sdl_has_keyboard_focus(const GameSession *gs);
  * キー配信の切り分け用（keyWindow の同一性など、SDL からは
  * 見えない AppKit 側の状態を C 側ログと同じファイルに残す） */
 void game_shell_log(const char *msg);
+
+/* play.log へ "[game] <msg>" の1行を書き出す。任意スレッドから
+ * 呼んでよい（内部 mutex で直列化。次曲プリロードの結果記録用） */
+void game_log_line(const char *msg);
 
 /* 終了/中断後に結果を取得する（GAME_RUNNING 中でも途中経過を返す） */
 void game_result(const GameSession *gs, GameResult *out);

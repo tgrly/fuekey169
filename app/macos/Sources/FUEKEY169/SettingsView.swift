@@ -16,6 +16,9 @@ struct SettingsView: View {
     @State private var tileColumns = 3
     @State private var autoOpenLibrary = false
     @State private var darkMode = false
+    @State private var genBga = true
+    @State private var playMovie = true
+    @State private var showFastSlow = true
     @State private var marginMode = 4
     @State private var hispeed = 1.0
     @State private var hsMode = 0
@@ -33,7 +36,7 @@ struct SettingsView: View {
 
     private var marginLabels: [String] {
         [L("従来（黒＋引き伸ばし）"), L("オレンジ単色"),
-         L("柑橘グラデ"), L("BGA色の淡色"), L("ぼかし拡散")]
+         L("柑橘グラデ"), L("外観に追従（白／黒）"), L("ぼかし拡散")]
     }
     /// 余白モードのミニチュア下のラベルは marginLabels の全文を
     /// 使う（短ラベルは 2026-12-09 の全文表示指示で廃止）
@@ -366,7 +369,9 @@ struct SettingsView: View {
     private func convertAllVideos() {
         let root = libraryPath
         guard !root.isEmpty else { return }
-        DispatchQueue.global(qos: .utility).async {
+        // ライブラリ読み込みと C 側の保持状態を共有するため、
+        // LibraryStore と同じ直列キューで走査する
+        LibraryStore.coreLibraryLoadQueue.async {
             let items = CoreLibrary.load(root: root)
             DispatchQueue.main.async {
                 VideoConvertStore.shared.convertMissing(charts: items)
@@ -378,7 +383,9 @@ struct SettingsView: View {
     private func generateAllPreviews() {
         let root = libraryPath
         guard !root.isEmpty else { return }
-        DispatchQueue.global(qos: .utility).async {
+        // ライブラリ読み込みと C 側の保持状態を共有するため、
+        // LibraryStore と同じ直列キューで走査する
+        LibraryStore.coreLibraryLoadQueue.async {
             let items = CoreLibrary.load(root: root)
             DispatchQueue.main.async {
                 PreviewGenStore.shared.generateMissing(charts: items)
@@ -439,6 +446,35 @@ struct SettingsView: View {
                         .labelsHidden()
                         .onChange(of: darkMode) {
                             AppSettings.setDarkMode($0)
+                        }
+                }
+            }
+            row(L("BGAが無い譜面に生成映像を表示"),
+                note: L("土台BGAが無い譜面では、曲に合わせた映像をプレイ中にリアルタイムで描画してBGAとして表示します")) {
+                HStack(spacing: 10) {
+                    MSIcon(name: "auto_awesome", size: 18)
+                        .foregroundStyle(muted)
+                    Toggle("", isOn: $genBga)
+                        .toggleStyle(.switch)
+                        // ON の色はダークモード等と同じくアクセント
+                        .tint(Color.juiceAccent)
+                        .labelsHidden()
+                        .onChange(of: genBga) {
+                            AppSettings.setGenBga($0)
+                        }
+                }
+            }
+            row(L("プレイ動画"),
+                note: L("動画BGAを再生します。OFFでは動画部分は黒表示になり、静止画BGAと生成映像は影響しません")) {
+                HStack(spacing: 10) {
+                    MSIcon(name: "play_arrow", size: 18)
+                        .foregroundStyle(muted)
+                    Toggle("", isOn: $playMovie)
+                        .toggleStyle(.switch)
+                        .tint(Color.juiceAccent)
+                        .labelsHidden()
+                        .onChange(of: playMovie) {
+                            AppSettings.setPlayMovie($0)
                         }
                 }
             }
@@ -511,6 +547,20 @@ struct SettingsView: View {
                         .font(.system(size: 14, weight: .bold, design: .monospaced))
                         .foregroundStyle(ink)
                         .frame(width: 76, alignment: .leading)
+                }
+            }
+            row(L("FAST/SLOW表示"),
+                note: L("判定ポップアップの脇に早押し／遅押しを表示します")) {
+                HStack(spacing: 10) {
+                    MSIcon(name: "bolt", size: 18)
+                        .foregroundStyle(muted)
+                    Toggle("", isOn: $showFastSlow)
+                        .toggleStyle(.switch)
+                        .tint(Color.juiceAccent)
+                        .labelsHidden()
+                        .onChange(of: showFastSlow) {
+                            AppSettings.setShowFastSlow($0)
+                        }
                 }
             }
             row(L("音量"), note: L("マスターボリューム（%）")) {
@@ -591,6 +641,9 @@ struct SettingsView: View {
         tileColumns = AppSettings.tileColumns
         autoOpenLibrary = AppSettings.autoOpenLibrary
         darkMode = AppSettings.darkMode
+        genBga = AppSettings.genBga
+        playMovie = AppSettings.playMovie
+        showFastSlow = AppSettings.showFastSlow
         marginMode = AppSettings.bgaMarginMode
         hispeed = AppSettings.hispeed
         hsMode = AppSettings.hsMode
