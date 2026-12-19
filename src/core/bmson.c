@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <math.h>
 
 static void *xrealloc(void *p, size_t n)
 {
@@ -49,7 +50,10 @@ struct Json {
 typedef struct {
     const char *p;
     int         failed;
+    int         depth;   /* 入れ子深度（スタック枯渇防止に上限あり） */
 } JParser;
+
+#define JS_MAX_DEPTH 128
 
 static void json_free(Json *j)
 {
@@ -118,11 +122,16 @@ static char *js_parse_string_raw(JParser *ps)
 {
     if (*ps->p != '"') { ps->failed = 1; return NULL; }
     ps->p++;
-    /* 出力は入力より長くならない（\uXXXX は最大でも 6→4 バイト） */
-    size_t cap = strlen(ps->p) + 1;
+    /* 小容量から倍増する（以前はファイル残量まるごとを確保して
+     * いたため、キー文字列の数だけ巨大確保が積み上がった） */
+    size_t cap = 64;
     char *out = xrealloc(NULL, cap);
     size_t n = 0;
     while (*ps->p && *ps->p != '"') {
+        if (n + 8 >= cap) {   /* 1文字の最大出力（UTF-8 4バイト）＋終端 */
+            cap *= 2;
+            out = xrealloc(out, cap);
+        }
         unsigned char c = (unsigned char)*ps->p;
         if (c == '\\') {
             ps->p++;
@@ -163,7 +172,9 @@ static char *js_parse_string_raw(JParser *ps)
     if (*ps->p != '"') { ps->failed = 1; free(out); return NULL; }
     ps->p++;
     out[n] = '\0';
-    return out;
+    /* 実長まで縮める（失敗しても元の確保のまま使える） */
+    char *shrunk = realloc(out, n + 1);
+    return shrunk ? shrunk : out;
 }
 
 static Json *js_parse_value(JParser *ps);
@@ -231,8 +242,13 @@ static Json *js_parse_value(JParser *ps)
 {
     js_skip_ws(ps);
     char c = *ps->p;
-    if (c == '{') return js_parse_object(ps);
-    if (c == '[') return js_parse_array(ps);
+    if (c == '{' || c == '[') {
+        if (ps->depth >= JS_MAX_DEPTH) { ps->failed = 1; return NULL; }
+        ps->depth++;
+        Json *j = (c == '{') ? js_parse_object(ps) : js_parse_array(ps);
+        ps->depth--;
+        return j;
+    }
     if (c == '"') {
         Json *j = json_new(J_STR);
         if (!j) { ps->failed = 1; return NULL; }
@@ -257,7 +273,9 @@ static Json *js_parse_value(JParser *ps)
     }
     char *end = NULL;
     double v = strtod(ps->p, &end);
-    if (end == ps->p) { ps->failed = 1; return NULL; }
+    /* JSON に無い NaN / Inf 表記や桁あふれは数値として受けない
+     * （後段の <= 0 チェックを NaN が素通りして時刻が壊れるため） */
+    if (end == ps->p || !isfinite(v)) { ps->failed = 1; return NULL; }
     ps->p = end;
     Json *j = json_new(J_NUM);
     if (!j) { ps->failed = 1; return NULL; }
@@ -284,7 +302,16 @@ static const char *jstr(const Json *j, const char *key, const char *def)
 static double jnum(const Json *j, const char *key, double def)
 {
     const Json *v = jobj_get(j, key);
-    return (v && v->type == J_NUM) ? v->num : def;
+    return (v && v->type == J_NUM && isfinite(v->num)) ? v->num : def;
+}
+
+/* 整数として読む。巨大な有限値の (int) 変換（未定義動作）を避ける */
+static int jint(const Json *j, const char *key, int def)
+{
+    double v = jnum(j, key, (double)def);
+    if (v > 1000000000.0) return 1000000000;
+    if (v < -1000000000.0) return -1000000000;
+    return (int)v;
 }
 
 static void copy_str(char *dst, size_t dst_size, const char *src)
@@ -501,6 +528,12 @@ BmsChart *bmson_load(const char *path, char *err, size_t err_size)
     long fsize = ftell(fp);
     fseek(fp, 0, SEEK_SET);
     if (fsize < 0) fsize = 0;
+    /* 譜面 JSON として現実的でない巨大入力は確保前に弾く */
+    if (fsize > 128L * 1024 * 1024) {
+        fclose(fp);
+        if (err) snprintf(err, err_size, "bmson too large: %s", path);
+        return NULL;
+    }
     char *buf = xrealloc(NULL, (size_t)fsize + 2);
     if (fsize > 0 && fread(buf, 1, (size_t)fsize, fp) != (size_t)fsize) {
         fclose(fp); free(buf);
@@ -510,7 +543,7 @@ BmsChart *bmson_load(const char *path, char *err, size_t err_size)
     fclose(fp);
     buf[fsize] = '\0';
 
-    JParser ps = { buf, 0 };
+    JParser ps = { buf, 0, 0 };
     Json *root = js_parse_value(&ps);
     if (ps.failed || !root || root->type != J_OBJ) {
         json_free(root);
@@ -575,11 +608,13 @@ BmsChart *bmson_load(const char *path, char *err, size_t err_size)
         copy_str(c->preview, sizeof(c->preview),
                  jstr(info, "preview_music", ""));
         c->bpm = jnum(info, "init_bpm", 130.0);
-        if (c->bpm <= 0.0) c->bpm = 130.0;
-        c->playlevel = (int)jnum(info, "level", 0.0);
+        if (!(c->bpm > 0.0) || c->bpm > 100000.0) c->bpm = 130.0;
+        c->playlevel = jint(info, "level", 0);
         c->total = jnum(info, "total", 0.0);
+        if (!(c->total >= 0.0)) c->total = 0.0;
         resolution = jnum(info, "resolution", 240.0);
-        if (resolution <= 0.0) resolution = 240.0;
+        if (!(resolution >= 1.0) || resolution > 100000.0)
+            resolution = 240.0;
         mode_hint = jstr(info, "mode_hint", "");
     }
 
@@ -591,7 +626,8 @@ BmsChart *bmson_load(const char *path, char *err, size_t err_size)
         for (int i = 0; i < bev->count; i++) {
             BpmEv e = { jnum(bev->items[i], "y", 0.0),
                         jnum(bev->items[i], "bpm", 0.0) };
-            if (e.bpm > 0.0) PUSH(bpms, nbpm, cbpm, e);
+            if (e.y >= 0.0 && e.bpm > 0.0 && e.bpm <= 100000.0)
+                PUSH(bpms, nbpm, cbpm, e);
         }
     }
     const Json *sev = jobj_get(root, "stop_events");
@@ -599,7 +635,7 @@ BmsChart *bmson_load(const char *path, char *err, size_t err_size)
         for (int i = 0; i < sev->count; i++) {
             StopEv e = { jnum(sev->items[i], "y", 0.0),
                          jnum(sev->items[i], "duration", 0.0) };
-            if (e.dur > 0.0) PUSH(stops, nstop, cstop, e);
+            if (e.y >= 0.0 && e.dur > 0.0) PUSH(stops, nstop, cstop, e);
         }
     }
 
@@ -619,7 +655,8 @@ BmsChart *bmson_load(const char *path, char *err, size_t err_size)
             for (int i = 0; i < bev->count; i++) {
                 BpmEv e = { jnum(bev->items[i], "y", 0.0),
                             jnum(bev->items[i], "bpm", 0.0) };
-                if (e.bpm > 0.0) PUSH(sorted, ns, cs, e);
+                if (e.y >= 0.0 && e.bpm > 0.0 && e.bpm <= 100000.0)
+                    PUSH(sorted, ns, cs, e);
             }
             if (ns > 1) qsort(sorted, (size_t)ns, sizeof(BpmEv), dblev_cmp);
             double cur = c->bpm;
@@ -654,7 +691,7 @@ BmsChart *bmson_load(const char *path, char *err, size_t err_size)
                 const Json *notes = jobj_get(sch->items[i], "notes");
                 if (!notes || notes->type != J_ARR) continue;
                 for (int k = 0; k < notes->count; k++) {
-                    int x = (int)jnum(notes->items[k], "x", 0.0);
+                    int x = jint(notes->items[k], "x", 0);
                     if (x > max_x) max_x = x;
                 }
             }
@@ -682,10 +719,12 @@ BmsChart *bmson_load(const char *path, char *err, size_t err_size)
                 const Json *n = notes->items[k];
                 RawNote r;
                 r.y = jnum(n, "y", 0.0);
-                r.x = (int)jnum(n, "x", 0.0);
+                r.x = jint(n, "x", 0);
                 r.l = jnum(n, "l", 0.0);
                 const Json *cv = jobj_get(n, "c");
                 r.cont = (cv && cv->type == J_BOOL && cv->num != 0.0);
+                if (r.y < 0.0) continue;
+                if (r.l < 0.0) r.l = 0.0;
                 PUSH(rn, nrn, crn, r);
                 double ey = r.y + (r.l > 0.0 ? r.l : 0.0);
                 if (ey > max_y) max_y = ey;
@@ -767,7 +806,7 @@ BmsChart *bmson_load(const char *path, char *err, size_t err_size)
         const Json *hdr = jobj_get(bga, "bga_header");
         if (hdr && hdr->type == J_ARR) {
             for (int i = 0; i < hdr->count; i++) {
-                int id = (int)jnum(hdr->items[i], "id", -1.0) + 1;
+                int id = jint(hdr->items[i], "id", -1) + 1;
                 if (id < 1 || id >= BMS_MAX_DEFS) continue;
                 copy_str(c->bmp_name[id], BMS_NAME_LEN,
                          jstr(hdr->items[i], "name", ""));
@@ -784,9 +823,9 @@ BmsChart *bmson_load(const char *path, char *err, size_t err_size)
             const Json *evs = jobj_get(bga, evtab[e].key);
             if (!evs || evs->type != J_ARR) continue;
             for (int i = 0; i < evs->count; i++) {
-                double y = jnum(evs->items[i], "y", 0.0);
-                int id = (int)jnum(evs->items[i], "id", -1.0) + 1;
-                if (id < 1) continue;
+                double y = jnum(evs->items[i], "y", -1.0);
+                int id = jint(evs->items[i], "id", -1) + 1;
+                if (id < 1 || id >= BMS_MAX_DEFS || y < 0.0) continue;
                 if (y > max_y) max_y = y;
                 BmsBgaEvent ge = { timemap_at(&tm, y), evtab[e].kind, id, seq++ };
                 PUSH(c->bga, c->bga_count, bga_cap, ge);
@@ -796,14 +835,24 @@ BmsChart *bmson_load(const char *path, char *err, size_t err_size)
 
     /* ---- 小節テーブル ---- */
     const Json *lines = jobj_get(root, "lines");
+    int have_lines = 0;
     if (lines && lines->type == J_ARR && lines->count > 0) {
+        for (int i = 0; i < lines->count; i++)
+            if (jnum(lines->items[i], "y", -1.0) >= 0.0) {
+                have_lines = 1;
+                break;
+            }
+    }
+    if (have_lines) {
         double *lys = NULL; int nl = 0, cl = 0;
         for (int i = 0; i < lines->count; i++) {
-            double y = jnum(lines->items[i], "y", 0.0);
+            double y = jnum(lines->items[i], "y", -1.0);
+            if (y < 0.0) continue;
             PUSH(lys, nl, cl, y);
             if (y > max_y) max_y = y;
         }
         if (nl > 1) qsort(lys, (size_t)nl, sizeof(double), dbl_cmp);
+        if (nl > 100000) nl = 100000;   /* 小節テーブル確保の上限 */
         c->measure_count = nl;
         c->measure_start_ms = xrealloc(NULL, sizeof(double) * (size_t)(nl + 1));
         for (int i = 0; i < nl; i++)
@@ -819,7 +868,11 @@ BmsChart *bmson_load(const char *path, char *err, size_t err_size)
         free(lys);
     } else {
         double mlen = 4.0 * resolution;
-        int nm = (int)(max_y / mlen) + 1;
+        /* 巨大な y や極小 resolution で小節数が天文学的にならない
+         * よう上限を設ける（実譜面は数百小節程度） */
+        double nm_d = max_y / mlen;
+        int nm = (nm_d > 100000.0) ? 100000 : (int)nm_d + 1;
+        if (nm < 1) nm = 1;
         c->measure_count = nm;
         c->measure_start_ms = xrealloc(NULL, sizeof(double) * (size_t)(nm + 1));
         for (int i = 0; i <= nm; i++)

@@ -202,6 +202,7 @@ final class PlaySession: ObservableObject {
                                       &err, Int32(err.count))
         }
         guard ok != 0 else {
+            destroyGame()   // C ハンドルを残さない
             updatePhase(.failed(String(cString: err)))
             return
         }
@@ -606,14 +607,17 @@ final class PlayLoadCoordinator: ObservableObject {
         isLoading = true
         let s = PlaySession(song: song, autoplay: autoplay)
         session = s
-        s.progressSink = { [weak self] stage, fraction, done, total in
-            guard let self, self.session === s else { return }
+        // [weak s] が無いと s -> クロージャ -> s の循環参照で
+        // セッションが解放されなくなる
+        s.progressSink = { [weak self, weak s] stage, fraction, done, total in
+            guard let self, let s, self.session === s else { return }
             self.stage = stage
             self.fraction = fraction
             self.done = done
             self.total = total
         }
-        s.onPhaseChange = { [weak self] phase in
+        s.onPhaseChange = { [weak self, weak s] phase in
+            guard let s else { return }
             self?.handlePhase(phase, of: s)
         }
         s.startLoading()
@@ -656,5 +660,8 @@ final class PlayLoadCoordinator: ObservableObject {
     /// 一区切りした時点で RootView から呼ぶ）
     func clearSession() {
         session = nil
+        // ロード中にクリアされても次回開始できるよう状態を戻す
+        isLoading = false
+        loadingGroupID = nil
     }
 }

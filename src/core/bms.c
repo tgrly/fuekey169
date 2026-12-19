@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <math.h>
 
 /* ------------------------------------------------------------------ */
 /* 小物                                                                */
@@ -28,6 +29,17 @@ static void *xrealloc(void *p, size_t n)
         }                                                               \
         (arr)[(cnt)++] = (item);                                        \
     } while (0)
+
+/* 数値ヘッダの検証付き読み取り。NaN / Inf / 範囲外は def を返す
+ * （#BPM 0 や #BPM abc で全ノート時刻が NaN 化するのを防ぐ） */
+static double parse_num_range(const char *val, double lo, double hi,
+                              double def)
+{
+    char *end = NULL;
+    double v = strtod(val, &end);
+    if (end == val || !isfinite(v) || v < lo || v > hi) return def;
+    return v;
+}
 
 /* base36 1文字 -> 値。不正なら -1 */
 static int b36val(int c)
@@ -404,6 +416,11 @@ BmsChart *bms_load(const char *path, char *err, size_t err_size)
     long fsize = ftell(fp);
     fseek(fp, 0, SEEK_SET);
     if (fsize < 0) fsize = 0;
+    if (fsize > 64L * 1024 * 1024) {
+        fclose(fp);
+        if (err) snprintf(err, err_size, "bms too large: %s", path);
+        return NULL;
+    }
     char *buf = xrealloc(NULL, (size_t)fsize + 1);
     if (fsize > 0 && fread(buf, 1, (size_t)fsize, fp) != (size_t)fsize) {
         fclose(fp); free(buf);
@@ -464,7 +481,8 @@ BmsChart *bms_load(const char *path, char *err, size_t err_size)
     char *p = buf;
     while (*p) {
         char *line_end = strchr(p, '\n');
-        size_t linelen = line_end ? (size_t)(line_end - p) : strlen(p);
+        size_t rawlen = line_end ? (size_t)(line_end - p) : strlen(p);
+        size_t linelen = rawlen;
         while (linelen > 0 && p[linelen - 1] == '\r') linelen--;
 
         if (linelen > 1 && p[0] == '#') {
@@ -519,11 +537,13 @@ BmsChart *bms_load(const char *path, char *err, size_t err_size)
                 else if (strcmp(token, "ARTIST") == 0) copy_trimmed(c->artist, sizeof(c->artist), val);
                 else if (strcmp(token, "STAGEFILE") == 0) copy_trimmed(c->stagefile, sizeof(c->stagefile), val);
                 else if (strcmp(token, "PREVIEW") == 0) copy_trimmed(c->preview, sizeof(c->preview), val);
-                else if (strcmp(token, "BPM") == 0) c->bpm = strtod(val, NULL);
+                else if (strcmp(token, "BPM") == 0)
+                    c->bpm = parse_num_range(val, 0.001, 100000.0, c->bpm);
                 else if (strcmp(token, "PLAYLEVEL") == 0) c->playlevel = atoi(val);
                 else if (strcmp(token, "DIFFICULTY") == 0) c->difficulty = atoi(val);
                 else if (strcmp(token, "RANK") == 0) c->rank = atoi(val);
-                else if (strcmp(token, "TOTAL") == 0) c->total = strtod(val, NULL);
+                else if (strcmp(token, "TOTAL") == 0)
+                    c->total = parse_num_range(val, 0.0, 100000.0, 0.0);
                 else if (strcmp(token, "VOLWAV") == 0) c->volwav = atoi(val);
                 else if (strcmp(token, "LNTYPE") == 0) c->lntype = atoi(val);
                 else if (strcmp(token, "LNOBJ") == 0) {
@@ -552,15 +572,17 @@ BmsChart *bms_load(const char *path, char *err, size_t err_size)
                 }
                 else if (strncmp(token, "BPM", 3) == 0 && strlen(token) == 5) {
                     int id = idpair(p + 4, base62);
-                    if (id >= 0) exbpm[id] = strtod(val, NULL);
+                    if (id >= 0)
+                        exbpm[id] = parse_num_range(val, 0.001, 100000.0, 0.0);
                 }
                 else if (strncmp(token, "STOP", 4) == 0 && strlen(token) == 6) {
                     int id = idpair(p + 5, base62);
-                    if (id >= 0) stopv[id] = strtod(val, NULL);
+                    if (id >= 0)
+                        stopv[id] = parse_num_range(val, 0.0, 100000.0, 0.0);
                 }
             }
         }
-        p = line_end ? line_end + 1 : p + linelen;
+        p = line_end ? line_end + 1 : p + rawlen;
     }
     free(buf);
 
@@ -574,6 +596,13 @@ BmsChart *bms_load(const char *path, char *err, size_t err_size)
 
     c->measure_count = max_measure + 1;
     c->measure_start_ms = calloc((size_t)c->measure_count + 1, sizeof(double));
+    if (!c->measure_start_ms) {
+        for (int i = 0; i < raw_cnt; i++) free(raw[i].data);
+        free(raw);
+        free(c);
+        if (err) snprintf(err, err_size, "out of memory: %s", path);
+        return NULL;
+    }
 
     /* 小節長比率（チャンネル 02 は「値」なので後勝ちにする:
      * raw をファイル順に走査して上書きすれば最後の行が残る） */
@@ -581,7 +610,7 @@ BmsChart *bms_load(const char *path, char *err, size_t err_size)
     for (int i = 0; i < c->measure_count; i++) ratio[i] = 1.0;
     for (int i = 0; i < raw_cnt; i++)
         if (raw[i].channel == 0x02) {
-            double v = strtod(raw[i].data, NULL);
+            double v = parse_num_range(raw[i].data, 0.001, 100.0, 0.0);
             if (v > 0.0) ratio[raw[i].measure] = v;
         }
 

@@ -40,10 +40,17 @@ static Pair g_pairs[PAIR_CACHE_MAX];
 static int g_pair_count = 0;
 static int g_fallback_count = 0;
 static SDL_mutex *g_lock = NULL;
+static SDL_SpinLock g_lock_init = 0;
 
 static void lock(void)
 {
-    if (!g_lock) g_lock = SDL_CreateMutex();
+    /* 遅延初期化の競合防止: 生成はスピンロックで直列化する
+     * （初回同時呼び出しで別々のミューテックスを掴まない） */
+    if (!g_lock) {
+        SDL_AtomicLock(&g_lock_init);
+        if (!g_lock) g_lock = SDL_CreateMutex();
+        SDL_AtomicUnlock(&g_lock_init);
+    }
     if (g_lock) SDL_LockMutex(g_lock);
 }
 
@@ -236,8 +243,11 @@ int path_resolve_ci(const char *path, char *out, size_t out_size)
     /* 解決済みペアの再利用（ログもカウンタも初回だけ） */
     for (int i = 0; i < g_pair_count; i++) {
         if (strcmp(g_pairs[i].from, path) == 0) {
-            if (strlen(g_pairs[i].to) + 1 <= out_size)
-                strcpy(out, g_pairs[i].to);
+            if (strlen(g_pairs[i].to) + 1 > out_size) {
+                unlock();
+                return 0;   /* 収まらないのに成功を返さない */
+            }
+            strcpy(out, g_pairs[i].to);
             unlock();
             return 2;
         }
@@ -383,8 +393,11 @@ int path_resolve_parent(const char *path, const char *dir,
     lock();
     for (int i = 0; i < g_parent_pair_count; i++) {
         if (strcmp(g_parent_pairs[i].from, path) == 0) {
-            if (strlen(g_parent_pairs[i].to) + 1 <= out_size)
-                strcpy(out, g_parent_pairs[i].to);
+            if (strlen(g_parent_pairs[i].to) + 1 > out_size) {
+                unlock();
+                return 0;   /* 収まらないのに成功を返さない */
+            }
+            strcpy(out, g_parent_pairs[i].to);
             unlock();
             return 1;
         }

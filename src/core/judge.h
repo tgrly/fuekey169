@@ -148,7 +148,9 @@ int judge_all_done(const Judge *j);              /* 全ノートの判定が確�
 typedef struct {
     int            note_count;   /* 整合性チェック用（譜面のノート数） */
     int            ln_count;     /* ln_head_* の要素数 */
+    int            ghost_count;  /* ghost_fired の要素数 */
     unsigned char *state;        /* [note_count] JUDGE_NOTE_* の複製 */
+    unsigned char *ghost_fired;  /* [ghost_count] ゴースト発火済みの複製 */
     int           *ln_head_kind; /* [ln_count] LN ノート分だけ（ノート順） */
     double        *ln_head_diff; /* [ln_count] 同上 */
     int            lane_cursor[BMS_LANE_COUNT_MAX];

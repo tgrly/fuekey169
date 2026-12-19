@@ -129,8 +129,21 @@ void judge_init(Judge *j, const BmsChart *chart)
     j->gauge_gain = n > 0 ? total / (double)n : 0.0;
     j->gauge = 0.0;
     j->money_b = n > 0 ? 100000.0 / (double)n : 0.0;
-    j->money_v = (10.0 * (double)n - 55.0) > 0.0
-               ? 50000.0 / (10.0 * (double)n - 55.0) : 0.0;
+    /* コンボボーナスの分母は「フルコンボ時の cb 合計」。
+     * n >= 10 では 10n-55 と一致し従来どおり。n < 10 でも
+     * オール PGREAT フルコンボでちょうど 200,000 点になる
+     * （以前は n=6 でボーナスが過剰加点され 300,000 点級に
+     * なっていた）。n=1 は cb が常に 0 なので基礎点側へ寄せる */
+    {
+        double cb_sum = 0.0;
+        for (int i = 1; i <= n; i++) {
+            int cb = i - 1;
+            if (cb > 10) cb = 10;
+            cb_sum += (double)cb;
+        }
+        j->money_v = cb_sum > 0.0 ? 50000.0 / cb_sum : 0.0;
+        if (n == 1) j->money_b = 200000.0 / 1.5;
+    }
 }
 
 void judge_reindex(Judge *j)
@@ -376,7 +389,13 @@ void judge_snapshot(const Judge *j, JudgeSnapshot *snap)
     memset(snap, 0, sizeof(*snap));
     snap->note_count = n;
     snap->ln_count = ln;
+    snap->ghost_count = j->chart->ghost_count;
     snap->state = malloc(sizeof(unsigned char) * (size_t)(n > 0 ? n : 1));
+    snap->ghost_fired = malloc(sizeof(unsigned char) *
+        (size_t)(snap->ghost_count > 0 ? snap->ghost_count : 1));
+    if (snap->ghost_fired && snap->ghost_count > 0 && j->ghost_fired)
+        memcpy(snap->ghost_fired, j->ghost_fired,
+               sizeof(unsigned char) * (size_t)snap->ghost_count);
     snap->ln_head_kind = malloc(sizeof(int) * (size_t)(ln > 0 ? ln : 1));
     snap->ln_head_diff = malloc(sizeof(double) * (size_t)(ln > 0 ? ln : 1));
     if (snap->state && n > 0)
@@ -407,6 +426,17 @@ int judge_restore(Judge *j, const JudgeSnapshot *snap, double restore_pos_ms)
     int n = j->chart->note_count;
     if (snap->state && n > 0)
         memcpy(j->state, snap->state, sizeof(unsigned char) * (size_t)n);
+    /* ゴースト発火状態も巻き戻す（戻さないと巻き戻し後に
+     * ゴーストのキー音が二度と鳴らなくなる） */
+    if (j->ghost_fired && j->chart->ghost_count > 0) {
+        if (snap->ghost_fired &&
+            snap->ghost_count == j->chart->ghost_count)
+            memcpy(j->ghost_fired, snap->ghost_fired,
+                   sizeof(unsigned char) * (size_t)snap->ghost_count);
+        else
+            memset(j->ghost_fired, 0,
+                   sizeof(unsigned char) * (size_t)j->chart->ghost_count);
+    }
     int k = 0;
     for (int i = 0; i < n; i++) {
         if (!j->chart->notes[i].is_ln) {
@@ -447,6 +477,7 @@ int judge_restore(Judge *j, const JudgeSnapshot *snap, double restore_pos_ms)
 void judge_snapshot_free(JudgeSnapshot *snap)
 {
     free(snap->state);
+    free(snap->ghost_fired);
     free(snap->ln_head_kind);
     free(snap->ln_head_diff);
     memset(snap, 0, sizeof(*snap));
