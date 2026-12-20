@@ -163,6 +163,10 @@ struct GameSession {
                                    途中切替でもベスト記録対象外に
                                    する既存ルールに揃える） */
     int        paused;
+    int        cursor_hidden;   /* 演奏中のマウスポインタ非表示状態
+                                   （cursor_apply が管理する） */
+    int        window_focused;  /* プレイウィンドウの入力フォーカス
+                                   （喪失中はポインタを表示へ戻す） */
     int        abort_requested;
     int        state;           /* GAME_* */
     int        started;
@@ -303,6 +307,8 @@ GameSession *game_create(void)
         gs->play_movie = 1;
         gs->show_fast_slow = 1;
         gs->pos_ms = -1.0; /* 開始前は負値（game_pos_ms の契約） */
+        gs->window_focused = 1; /* フォーカスイベント前でも隠せるよう
+                                   既定はフォーカス有りとする */
         if (!g_genbga_mutex)
             g_genbga_mutex = SDL_CreateMutex();
         gs->genbga_lock = g_genbga_mutex;
@@ -343,6 +349,58 @@ double game_pos_ms(GameSession *gs)
 }
 
 static void snapshot_result(GameSession *gs); /* 後方宣言 */
+
+/* ---------------- マウスポインタの表示/非表示 ----------------
+ * 演奏中はキー操作前提のためポインタを隠す（2026-12-20 本人
+ * 希望）。設定項目にはせず常時この挙動とする（ポーズで表示に
+ * 戻るため、隠れたまま困る場面がない）。マウスを動かしても
+ * 出てこない: SDL_ShowCursor(SDL_DISABLE) は移動では解除され
+ * ない。ただし SDL_ShowCursor(SDL_QUERY) が返すのは SDL 内部の
+ * キャッシュで、OS の実状態ではない（同値の再設定も内部で
+ * 早期リターンする）。そのためウィンドウ表示時とフォーカス
+ * 復帰・マウス進入時は SDL_SetCursor(NULL) で強制再描画して
+ * 実状態へ反映させる（neon レビュー 2026-12-20 の指摘）。
+ * フォーカス喪失中は表示へ戻し、別アプリや選曲ウィンドウで
+ * 隠れたままにしない。復帰はポーズ・フォーカス喪失・演奏
+ * 終了/中断（teardown）・ロード中間状態の後始末
+ * （load_partial_cleanup）で行い、選曲/リザルトやアプリ
+ * 終了時に隠れたまま残らないようにする。
+ * 呼び出しはメインスレッド前提（シェルモードの
+ * game_finish_load は背景スレッドで走るため、そこでは呼ばず
+ * game_present_window で隠す） */
+static void cursor_apply(GameSession *gs, int hidden)
+{
+    if (!gs) return;
+    hidden = hidden ? 1 : 0;
+    int want = hidden ? SDL_DISABLE : SDL_ENABLE;
+    if (SDL_ShowCursor(SDL_QUERY) != want)
+        SDL_ShowCursor(want);
+    if (gs->cursor_hidden != hidden) {
+        gs->cursor_hidden = hidden;
+        game_log("cursor: %s", hidden ? "hidden" : "shown");
+    }
+}
+
+/* 現在のセッション状態に対する希望表示を適用する
+ * （演奏中かつ非ポーズかつフォーカス有りのときだけ隠す） */
+static void cursor_sync(GameSession *gs)
+{
+    if (!gs) return;
+    cursor_apply(gs, gs->started && !gs->paused &&
+                     gs->window_focused &&
+                     gs->state == GAME_RUNNING);
+}
+
+/* 希望状態を OS の実状態へ強制反映する。SDL_ShowCursor は
+ * 内部キャッシュと同値だと何もしないため、ウィンドウ表示や
+ * フォーカス復帰の直後は SDL_SetCursor(NULL) の強制再描画で
+ * 反映させる（公式ドキュメントの用途） */
+static void cursor_force_reapply(GameSession *gs)
+{
+    if (!gs) return;
+    cursor_sync(gs);
+    SDL_SetCursor(NULL);
+}
 
 /* ---------------- BGM テール（リザルトへの鳴り越し） ----------------
  * 曲の終了判定は「最終小節＋1小節」の通過で立つため（player.c）、
@@ -387,6 +445,10 @@ static void load_partial_cleanup(GameSession *gs);
 
 static void session_teardown_impl(GameSession *gs, int keep_tail)
 {
+    /* 演奏終了/中断/破棄のいずれでも、ウィンドウを壊す前に
+     * ポインタを表示へ戻す（リザルト・選曲で隠れたままに
+     * ならないため） */
+    cursor_apply(gs, 0);
     if (!gs->started) return;
     if (!gs->result_valid && gs->chart && gs->judge_ready) {
         snapshot_result(gs);
@@ -758,6 +820,10 @@ void game_present_window(GameSession *gs)
     SDL_ShowWindow(gs->win);
     SDL_RaiseWindow(gs->win);
     SDL_SetWindowInputFocus(gs->win);
+    /* プレイ画面が表に出るこの時点でポインタを隠す。内部
+     * キャッシュと同値でも実状態へ反映させるため強制再描画 */
+    gs->window_focused = 1;
+    cursor_force_reapply(gs);
     game_log("window: presented (shell load mode)");
 }
 
@@ -809,6 +875,7 @@ static void game_load_stage(GameSession *gs, const char *stage)
 static void load_partial_cleanup(GameSession *gs)
 {
     if (!gs || !gs->load_pending) return;
+    cursor_apply(gs, 0); /* 念のため表示へ戻す */
     if (s_load_gs == gs) s_load_gs = NULL;
     if (gs->view) { playview_destroy(gs->view); gs->view = NULL; }
     if (gs->ren) { SDL_DestroyRenderer(gs->ren); gs->ren = NULL; }
@@ -1163,6 +1230,10 @@ int game_finish_load(GameSession *gs, char *err, int err_size)
     gs->pressed_count = 0;
     gs->heartbeat_last = SDL_GetTicks();
     gs->started = 1;
+    /* 演奏開始: ポインタを隠す。シェルモードでは本関数が背景
+     * スレッドで走りウィンドウもまだ非表示のため、ここでは
+     * 触らず game_present_window（メインスレッド）で隠す */
+    if (!gs->load_shell_ui) cursor_sync(gs);
     game_set_pos_ms(gs, -gs->player.lead_in_ms);
 
     {
@@ -1219,6 +1290,8 @@ static void do_pause(GameSession *gs, int paused)
     if (gs->paused == paused) return;
     gs->paused = paused;
     if (gs->audio_device) sound_set_paused(paused);
+    /* ポーズ中はポインタを表示し、再開で再び隠す */
+    cursor_sync(gs);
     game_log("pause: %d", paused);
 }
 
@@ -1455,6 +1528,12 @@ int game_tick(GameSession *gs)
     if (gs->state != GAME_RUNNING) return gs->state;
     if (!gs->started) return GAME_ABORTED;
 
+    /* ポインタの希望状態をセッション状態へ毎フレーム同期する
+     * （状態遷移の取りこぼし防止。OS 実状態への強制反映は
+     * ウィンドウ表示・フォーカス復帰時の cursor_force_reapply
+     * が担う。ずれが無ければ無コスト） */
+    cursor_sync(gs);
+
     /* --- イベント --- */
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
@@ -1465,10 +1544,19 @@ int game_tick(GameSession *gs)
         case SDL_WINDOWEVENT:
             if (e.window.event == SDL_WINDOWEVENT_CLOSE)
                 gs->abort_requested = 1;
-            else if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED)
+            else if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
                 game_log("window: focus gained");
-            else if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                gs->window_focused = 1;
+                cursor_force_reapply(gs);
+            } else if (e.window.event == SDL_WINDOWEVENT_ENTER) {
+                /* マウスがプレイウィンドウへ戻った時点で実状態へ
+                 * 反映し直す（演奏中は隠れたままになる） */
+                cursor_force_reapply(gs);
+            } else if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                 game_log("window: focus lost");
+                /* 別アプリや選曲ウィンドウで隠れたままにしない */
+                gs->window_focused = 0;
+                cursor_sync(gs);
                 /* フォーカスを失っている間に離されたキーは
                  * keyup が届かないため、押下状態が固着して
                  * そのキーが以後効かなくなる。全キーの解放を
